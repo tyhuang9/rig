@@ -271,15 +271,16 @@ func TestRetainedAdapterPostEffectRefusalsReturnNoProofOrSecondCommand(t *testin
 }
 
 type retainedAdapterFixture struct {
-	db        *sql.DB
-	repo      *applifecycle.Repository
-	jobs      *jobs.Service
-	operation applifecycle.Operation
-	claim     applifecycle.WorkerClaim
-	adapter   *Retained
-	runner    *retainedAdapterRunner
-	ctx       context.Context
-	release   func() error
+	db         *sql.DB
+	repo       *applifecycle.Repository
+	jobs       *jobs.Service
+	operation  applifecycle.Operation
+	claim      applifecycle.WorkerClaim
+	adapter    *Retained
+	candidates *generatedingress.GeneratedCandidateAuthority
+	runner     *retainedAdapterRunner
+	ctx        context.Context
+	release    func() error
 }
 
 func newRetainedAdapterFixture(t *testing.T, componentCount int, action applifecycle.Action, baseline applifecycle.BaselineDisposition) *retainedAdapterFixture {
@@ -596,7 +597,7 @@ func newRetainedAdapterFixture(t *testing.T, componentCount int, action applifec
 	runner.requests = nil
 	runner.inspectCounts = make(map[string]int)
 	return &retainedAdapterFixture{db: db, repo: repo, jobs: service, operation: accepted.Operation, claim: claim,
-		adapter: adapter, runner: runner, ctx: ctx, release: releaseScope}
+		adapter: adapter, candidates: domain.Candidates(), runner: runner, ctx: ctx, release: releaseScope}
 }
 
 func beginAdapterEffect(t *testing.T, fixture *retainedAdapterFixture, boundary applifecycle.Boundary, component string, mode applifecycle.EffectMode) applifecycle.Intent {

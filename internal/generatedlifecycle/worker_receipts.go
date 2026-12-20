@@ -37,7 +37,7 @@ func (r *Retained) ReconcileRunningStarts(ctx context.Context, claim applifecycl
 	}
 	// The reservation is private to this observation. No command can have
 	// consumed a share, even if cancellation or scope shutdown interrupts it.
-	proofs, observeErr := r.observeRunningStarts(ctx, set, before)
+	proofs, observeErr := r.observeRunningStarts(ctx, set, before, "")
 	releaseErr := r.runtime.ReleaseUnattemptedRetainedReservation(ctx, set.reservation)
 	if observeErr != nil || releaseErr != nil {
 		return 0, errors.Join(observeErr, releaseErr)
@@ -69,7 +69,9 @@ func (r *Retained) readStartProgress(ctx context.Context, claim applifecycle.Wor
 	return progress, tx.Commit()
 }
 
-func (r *Retained) observeRunningStarts(ctx context.Context, set *StartSet, before applifecycle.WorkerProgress) ([]applifecycle.EffectProofV1, error) {
+// Require a stable complete census except for the single stopped member
+// that must now be running after a start. Never mutate the prepared set.
+func (r *Retained) observeRunningStarts(ctx context.Context, set *StartSet, before applifecycle.WorkerProgress, started string) ([]applifecycle.EffectProofV1, error) {
 	if !sameOperation(set.operation, before.Operation) {
 		return nil, ErrRetainedAuthority
 	}
@@ -80,6 +82,9 @@ func (r *Retained) observeRunningStarts(ctx context.Context, set *StartSet, befo
 	var proofs []applifecycle.EffectProofV1
 	for _, current := range observed {
 		previous, ok := set.observations[current.Component]
+		if current.Component == started {
+			previous.State = generatedruntime.RetainedRunning
+		}
 		if !ok || previous.TargetDigest != current.TargetDigest || previous.State != current.State {
 			return nil, ErrRetainedAuthority
 		}
