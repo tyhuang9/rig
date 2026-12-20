@@ -1,11 +1,12 @@
 // Package generatedlifecycle composes durable application lifecycle authority
-// with the generated runtime's retained-container primitives. It creates no
-// jobs, intents, receipts, routes, or public action surface.
+// with the generated runtime's retained-container primitives. It can reconcile
+// running start receipts, but creates no jobs, intents, routes or public actions.
 package generatedlifecycle
 
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 var ErrRetainedAuthority = errors.New("generated lifecycle retained authority refused")
 
 type Retained struct {
+	db         *sql.DB
 	repository *applifecycle.Repository
 	runtime    *generatedruntime.Engine
 }
@@ -35,11 +37,11 @@ type StartSet struct {
 	observations map[string]generatedruntime.RetainedObservation
 }
 
-func NewRetained(repository *applifecycle.Repository, runtime *generatedruntime.Engine) (*Retained, error) {
-	if repository == nil || runtime == nil {
+func NewRetained(db *sql.DB, runtime *generatedruntime.Engine) (*Retained, error) {
+	if db == nil || runtime == nil {
 		return nil, ErrRetainedAuthority
 	}
-	return &Retained{repository: repository, runtime: runtime}, nil
+	return &Retained{db: db, repository: applifecycle.New(db), runtime: runtime}, nil
 }
 
 // PrepareStarts loads the canonical complete pending-start roster, observes
@@ -239,21 +241,30 @@ func (r *Retained) requireStartSet(ctx context.Context, claim applifecycle.Worke
 }
 
 func (r *Retained) requireKnownStartRoster(ctx context.Context, set *StartSet) error {
+	_, err := r.observeStartRoster(ctx, set)
+	return err
+}
+
+func (r *Retained) observeStartRoster(ctx context.Context, set *StartSet) ([]generatedruntime.RetainedObservation, error) {
 	values := make([]generatedruntime.RetainedTarget, 0, len(set.ordered))
 	for _, name := range set.ordered {
 		values = append(values, set.targets[name])
 	}
 	observed, err := r.runtime.ObserveRetained(ctx, values)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for _, observation := range observed {
+	if len(observed) != len(set.ordered) {
+		return nil, ErrRetainedAuthority
+	}
+	for index, observation := range observed {
 		authority, exists := set.authorities[observation.Component]
-		if !exists || authority.Receipt != nil && observation.State != generatedruntime.RetainedRunning {
-			return ErrRetainedAuthority
+		if !exists || observation.Component != set.ordered[index] ||
+			authority.Receipt != nil && observation.State != generatedruntime.RetainedRunning {
+			return nil, ErrRetainedAuthority
 		}
 	}
-	return nil
+	return observed, nil
 }
 
 func validStartSet(owner *Retained, set *StartSet, component string) bool {
