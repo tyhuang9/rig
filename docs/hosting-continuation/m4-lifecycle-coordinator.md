@@ -307,6 +307,61 @@ process recovery and second-device access unverified. No public action is
 enabled. Keep this observer disconnected on rollback and leave every
 pending intent and protected record intact.
 
+### Applying withdrawal on a rebind gateway
+
+The private driver requires the worker's deployment-effects scope, both
+gateway locks and a pending withdrawal intent. It checks the protected V2
+route, selected interface, rebind fence, worker attempt and desired and
+active heads again before each command. It rejects an unknown configuration,
+an ambiguous JSON object, a changed gateway or endpoint inventory, an unsafe
+staging destination or unexpected staged bytes. No SQL transaction spans a
+Docker command. Stopped-baseline operations always use observation alone.
+
+Each configuration must independently match the original serving projection
+or the exact proposed withdrawal. The driver stages and validates the proposal
+before any replacement. It checks the startup file before switching traffic
+so a gateway restart cannot reintroduce the target after a successful reload.
+
+| Live traffic | Startup file | Action after proving ownership and authority |
+| --- | --- | --- |
+| Serving | Serving | Replace the startup file, then reload |
+| Serving | Withdrawn | Reload only after revalidating the candidate |
+| Withdrawn | Serving | Replace the startup file without reloading |
+| Withdrawn | Withdrawn | Observe only |
+
+Any uncertain result leaves the intent unresolved. A retry reads both
+configurations again. It never compensates by restoring the route. Final
+observation still requires both configurations, retained networks, working
+neighbors and empty fallbacks at the withdrawn listeners. This driver does
+not change protected route history, write a receipt or authorize container
+effects. Keep it disconnected until the worker can also recover across
+protected and journal writes. On rollback preserve the journal, gateway
+files, LAN approvals and reservations. Do not blindly reload a prior route.
+
+**Local verification on 20 December 2026** used Go 1.26.7. The same 71
+baseline cases passed on Windows and Linux. At `b60fc95` all 103 selected
+cases passed on Windows and under Linux race detection, including subtests.
+The two-app command tests use a real protected fixture and simulated Docker
+and worker boundaries. They interrupt all five commands, change authority,
+replace files, break a neighbor and restart the simulated gateway after the
+file move. The separate SQLite retry case also refuses a native upgrade
+before Docker access. To repeat the selected Linux run use
+
+```sh
+go test -race -count=1 -json -timeout=20m ./internal/generatedingress -run '^Test(GatewayCurrentLifecycleWithdrawal|ManagedGatewayCurrentPhysicalRuntimeExecutorRecoversMixedChangedNetworkAndLostReloadAck|InspectStoppedCaddyRestartConfig|InspectLiveCaddyConfig|ProbeGatewayV2HostStatusOriginatesDirectHTTP|ManagedGatewayCurrentPhysicalRuntimeCommandsUseProtectedContainerIdentity|GatewayV2ConfigFilename)'
+```
+
+An external local harness captured the five simulated command results and
+replayed them with Caddy v2.11.4. It ran real validation and reload on a
+private admin socket and started a second process from the installed file.
+All 154 HTTP checks passed across seven stages. All 84 concurrent neighbor
+requests through reload returned the expected content. Traffic stayed live
+after the file move, disappeared on reload and remained absent after restart.
+The harness used temporary files, loopback ports, synthetic upstreams and
+remapped probes. It stopped concurrent sampling before restarting Caddy.
+Docker archive metadata, Docker networking, controller process recovery,
+power loss, native upgrades and access from another device remain unverified.
+
 ### Ordinary deployment binding storage
 
 Each ordinary deployment needs an immutable binding to its accepted desired
