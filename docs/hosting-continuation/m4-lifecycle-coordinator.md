@@ -440,8 +440,8 @@ After the stop, recheck all components and authority before returning proof.
 A missing or uncertain container or a running sibling with a stop receipt
 prevents advancement. Never remove a retained container during recovery.
 
-`ReconcileStopped` makes two independent observations of the same pinned
-roster. It never sends a stop. A stable running command target remains
+The stop worker makes two independent observations of the same pinned
+roster during recovery. A stable running command target remains
 pending. Record only freshly observed stopped members in one short writer
 transaction after rechecking authority. A changed attempt, incomplete set
 or invalid next boundary aborts the batch. Stop advances to the completion
@@ -480,12 +480,82 @@ worker attempt reached the publication boundary. SQLite held six intents
 and six receipts. The API and web slots each stopped and started once. This
 test used one process and a simulated runtime. It did not publish traffic.
 
-The adapter depends on an outer worker holding effects exclusion. It has no
-production dispatcher here. A controller resuming an operation must freshly
-verify the withdrawn gateway before issuing component effects. The durable
-withdrawal receipt alone cannot prove current traffic absence. Tests used
-simulated Docker commands. Keep the public controls disabled pending real
-container, traffic, restart and application-owned database acceptance.
+### Checking the withdrawn gateway during stop delivery
+
+`Retained.DispatchStops` handles withdrawal and stop for the selected
+generated V2 rebind domain. The caller must hold the deployment effects
+lease. The gateway holds its process and filesystem locks for the entire
+roster. A historical withdrawal identifies the target to inspect. Only a
+fresh observation can establish that traffic is still absent.
+
+For a running baseline, reconstruct the prior publication from validated
+history and match the exact withdrawn record. For a stopped baseline, match
+the existing dormant record without changing its authority. Check the live
+and restart configurations, owned networks, local and LAN listener responses
+and serving neighbors. Read the protected selection and guarded worker state
+on each side of the observation. Repeat before each command and receipt
+batch. A failed or expired check cannot be reused.
+
+Recover already stopped members first. If a sibling stops during a gateway
+probe, defer further commands until recovery. Two matching observations of
+the entire roster must bracket the gateway check for each receipt batch.
+Revalidate the current claim, deployment and pending intents in the writer.
+External operations run outside the SQL writer. A partial result reports
+committed receipts, leaving the remaining intents for a fresh attempt.
+
+On 20 December 2026 the initial Windows and Linux baselines passed 34 cases.
+The expanded selection passed 72 matching cases on Windows and under the
+Linux race detector. All 57 cases in `internal/generatedlifecycle` also passed
+on both systems. Counts include subtests and overlap. The Linux race runs
+used these selectors with Go 1.26.7.
+
+```sh
+go test -race -count=1 -json -timeout=20m ./internal/applifecycle ./internal/generatedingress -run '^Test(LifecycleWorkerProgress|GatewayCurrentLifecycleStop|GatewayCurrentLifecycleWithdrawal(Record|ObserverLocked|Projection|Refusal))'
+go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle ./internal/generatedruntime -run '^Test(WorkerStopDispatch|RetainedRuntimeStopsWithoutRemoval|RetainedRuntimeRequiresOwnedNetwork)'
+go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle -run '^Test(WorkerStop(Roster|Recovery|Command)|RetainedAdapterObservationOnlyStop|RetainedAdapterStopUsesCurrentRepositoryAuthorityAndNeverRemoves|RetainedAdapterPostEffectRefusalsReturnNoProofOrSecondCommand)'
+```
+
+The worker accepts Stop and running Restart at either withdrawal or stop.
+A stopped Restart and a Start never enter this path. Before inspecting the
+daemon, check that the current worker owns a V2 rebind operation that
+includes a stop. Read the boundary again under both gateway locks. At
+withdrawal, apply or recover the route change and commit its receipt.
+At stop, skip withdrawal entirely. In both cases prove the route is still
+dormant before retaining the stop roster. A read error blocks delivery.
+
+The handoff test reopened SQLite three times and reacquired both leases
+on every attempt. The first attempt saved the route and lost the receipt.
+The second recovered the receipt and stopped before recording any component
+intent. The third retained the roster. The fourth found the original stop
+intent and refused further work after cancellation. The five simulated
+gateway changes happened only on the first attempt. The route bytes stayed
+unchanged on retry, and the interrupted worker wrote no stop receipt.
+
+A separate test held the manager and filesystem locks across all five
+changes and the first stop callback. Losing the release acknowledgment
+blocked the next attempt before Docker inspection. Worker tests recovered
+a two-component restart after the first stop. Restoring either live or
+restart traffic independently blocked delivery.
+
+The follow-up ran the complete lifecycle package on Windows and Linux,
+including the four new admission cases for a total of 61. The 38 focused
+handoff cases and the separate lock test passed on Windows and under
+the Linux race detector. The Linux commands were
+
+```sh
+go test -race -count=1 -json -timeout=20m ./internal/generatedingress -run '^Test(GatewayCurrentLifecycle(StopGateway|WithdrawalRecord))'
+go test -race -count=1 -json -timeout=20m ./internal/applifecycle ./internal/generatedlifecycle -run '^Test(LifecycleWorkerProgress|WorkerStopDispatch|WorkerWithdrawalRequiresV2AndCurrentBoundary)'
+go test -race -count=1 -json -timeout=20m ./internal/generatedingress -run '^TestGatewayCurrentLifecycleStopHandoffLock$'
+```
+
+These tests used simulated Docker and listener responses. An additional
+temporary Go overlay exercised compatibility with the start and health
+workers across three attempts. It observed six intents, six receipts,
+two stops and two starts, with publication still pending. The overlay is
+separate from this branch. A real controller-to-Docker run with the selected
+domain, process loss, traffic checks and database persistence is outstanding.
+Keep public controls disabled. To roll back, leave dispatch disabled and
+preserve the protected route, retained containers, intents and receipts.
 
 ### Ordinary deployment binding storage
 

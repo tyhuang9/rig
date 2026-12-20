@@ -64,30 +64,41 @@ func (d gatewayWithdrawalObserver) withdrawalTargetLocked(ctx context.Context, r
 	invalid := func() (gatewayCurrentPhysicalTarget, error) {
 		return gatewayCurrentPhysicalTarget{}, gatewayCurrentPhysicalDriverError(ctx)
 	}
-	m := d.manager
-	if m == nil || repo == nil || d.preflight == nil || d.hostProbe == nil || d.servingProbe == nil || d.containerProbe == nil ||
-		m.options.RebindFenceCheck == nil || claim.JobID() == "" || claim.Attempt() < 1 ||
-		ctx == nil || ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
+	if repo == nil || claim.JobID() == "" || claim.Attempt() < 1 {
 		return invalid()
 	}
-	selected, _, err := m.readGatewayCurrentProtectedSelectionLocked(ctx)
-	if err != nil || selected.Legacy != nil || selected.V2 == nil ||
-		selected.V2.Source.Kind != gatewayCurrentSelectionRebind || selected.V2.Source.State == nil {
-		return invalid()
-	}
-	target, err := gatewayCurrentPhysicalTargetFor(selected.V2.Source, *selected.V2.Source.State, nil, nil)
-	if err != nil || d.preflight(selected.V2.State.Profile) != nil || m.options.RebindFenceCheck(ctx) != nil {
+	target, state, err := d.selectedWithdrawalLocked(ctx)
+	if err != nil {
 		return invalid()
 	}
 	progress, err := repo.ReadWithdrawalProgress(ctx, claim)
 	if err != nil || progress.Operation.JobID != claim.JobID() || plan.Intent.WriterAttempt > claim.Attempt() {
 		return invalid()
 	}
-	expected, err := gatewayCurrentWithdrawalPlanV2(selected.V2.State, progress)
-	if err != nil || !reflect.DeepEqual(expected, plan) || ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
+	expected, err := gatewayCurrentWithdrawalPlanV2(state, progress)
+	if err != nil || !reflect.DeepEqual(expected, plan) || ctx.Err() != nil || d.manager.gatewayRebindAdmissionBlocked() {
 		return invalid()
 	}
 	return target, nil
+}
+
+func (d gatewayWithdrawalObserver) selectedWithdrawalLocked(ctx context.Context) (gatewayCurrentPhysicalTarget, gatewayCurrentRouteStateV2, error) {
+	m := d.manager
+	if m == nil || d.preflight == nil || d.hostProbe == nil || d.servingProbe == nil || d.containerProbe == nil ||
+		m.options.RebindFenceCheck == nil ||
+		ctx == nil || ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
+		return gatewayCurrentPhysicalTarget{}, gatewayCurrentRouteStateV2{}, gatewayCurrentPhysicalDriverError(ctx)
+	}
+	selected, _, err := m.readGatewayCurrentProtectedSelectionLocked(ctx)
+	if err != nil || selected.Legacy != nil || selected.V2 == nil ||
+		selected.V2.Source.Kind != gatewayCurrentSelectionRebind || selected.V2.Source.State == nil {
+		return gatewayCurrentPhysicalTarget{}, gatewayCurrentRouteStateV2{}, gatewayCurrentPhysicalDriverError(ctx)
+	}
+	target, err := gatewayCurrentPhysicalTargetFor(selected.V2.Source, *selected.V2.Source.State, nil, nil)
+	if err != nil || d.preflight(selected.V2.State.Profile) != nil || m.options.RebindFenceCheck(ctx) != nil {
+		return gatewayCurrentPhysicalTarget{}, gatewayCurrentRouteStateV2{}, gatewayCurrentPhysicalDriverError(ctx)
+	}
+	return target, selected.V2.State, nil
 }
 
 // Use the terminal for immutable Docker ownership only. The V2 projection

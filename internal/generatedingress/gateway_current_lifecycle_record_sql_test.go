@@ -5,6 +5,7 @@ package generatedingress
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -49,8 +50,9 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 	appID := f.migration.guarded.appID
 	var jobID, path string
 	var frozen []byte
+	var stop applifecycle.Intent
 	defer func() { clear(frozen) }()
-	for attempt := 1; attempt <= 2; attempt++ {
+	for attempt := 1; attempt <= 4; attempt++ {
 		func() {
 			m := freshGatewayRebindRecoveryManager(f.manager)
 			ctx := context.Background()
@@ -145,33 +147,91 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 			d := gatewayWithdrawalDriver{newGatewayWithdrawalObserver(m)}
 			d.preflight = func(gatewayProfileBinding) error { return nil }
 			d.hostProbe, d.containerProbe, d.servingProbe = r.hostProbe, r.containerProbe, r.hostProbe
-			journal := &interruptedWithdrawalJournal{Repository: repo}
-			withdrawErr := d.withdraw(ctx, journal, claim)
-			progress, err := repo.ReadWorkerProgress(ctx, claim)
-			if err != nil {
-				t.Fatal(err)
-			}
-			data, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer clear(data)
-			if len(r.effects) != effects+5 {
-				t.Fatalf("attempt %d issued cumulative %d effects, boundary %s, withdrawal error %v", attempt, len(r.effects)-effects, progress.Boundary, withdrawErr)
-			}
-			if attempt == 1 {
-				if !journal.interrupted || withdrawErr == nil || progress.Boundary != applifecycle.BoundaryWithdraw || len(progress.Pending) != 1 {
-					t.Fatalf("receipt interruption=%t did not leave one intent", journal.interrupted)
+			if attempt < 3 {
+				journal := &interruptedWithdrawalJournal{Repository: repo}
+				interrupted := errors.New("lost worker at stop handoff")
+				entered := false
+				withdrawErr := d.withStopGateway(ctx, journal, claim, func(check func() error) error {
+					entered = true
+					if err := check(); err != nil {
+						return err
+					}
+					return interrupted
+				})
+				progress, err := repo.ReadWorkerProgress(ctx, claim)
+				if err != nil {
+					t.Fatal(err)
 				}
-				frozen = bytes.Clone(data)
-			} else if withdrawErr != nil || progress.Boundary != applifecycle.BoundaryStop || len(progress.Missing) != 1 || !bytes.Equal(frozen, data) {
-				t.Fatalf("read-only recovery did not advance to stop: %v", withdrawErr)
-			}
-			var intents, receipts int
-			if err := db.QueryRow(`SELECT
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer clear(data)
+				if len(r.effects) != effects+5 {
+					t.Fatalf("attempt %d issued cumulative %d effects, boundary %s, withdrawal error %v", attempt, len(r.effects)-effects, progress.Boundary, withdrawErr)
+				}
+				if attempt == 1 {
+					if entered || !journal.interrupted || withdrawErr == nil || progress.Boundary != applifecycle.BoundaryWithdraw || len(progress.Pending) != 1 {
+						t.Fatalf("receipt interruption=%t did not leave one intent", journal.interrupted)
+					}
+					frozen = bytes.Clone(data)
+				} else if !entered || !errors.Is(withdrawErr, interrupted) || progress.Boundary != applifecycle.BoundaryStop || len(progress.Missing) != 1 || !bytes.Equal(frozen, data) {
+					t.Fatalf("read-only recovery did not advance to stop: %v", withdrawErr)
+				}
+				var intents, receipts int
+				if err := db.QueryRow(`SELECT
 				(SELECT count(*) FROM application_lifecycle_effect_intents WHERE job_id=? AND writer_attempt=1),
 				(SELECT count(*) FROM application_lifecycle_effect_receipts WHERE job_id=? AND writer_attempt=2)`, jobID, jobID).Scan(&intents, &receipts); err != nil || intents != 1 || receipts != attempt-1 {
-				t.Fatalf("unexpected journal: %v", err)
+					t.Fatalf("unexpected journal: %v", err)
+				}
+
+				return
+			}
+			// Attempt three resumes after withdrawal but before retaining stops.
+			// Attempt four must see that roster under a new worker and owner.
+			if _, err := repo.ReadWithdrawalProgress(ctx, claim); err == nil {
+				t.Fatal("receipt allowed withdrawal again")
+			}
+			cancelled := false
+			checkErr := d.withStopGateway(ctx, repo, claim, func(recheck func() error) error {
+				if err := repo.RetainStopRoster(ctx, claim); err != nil {
+					return err
+				}
+				if err := recheck(); err != nil {
+					return err
+				}
+				p, err := repo.ReadStopProgress(ctx, claim)
+				if err != nil || len(p.Missing) != 0 || len(p.Pending) != 1 {
+					t.Fatalf("stop roster: %v", err)
+				}
+				intent, err := p.StopWithdrawal()
+				if err != nil || intent.WriterAttempt != 1 || p.Pending[0].WriterAttempt != 3 {
+					t.Fatalf("withdrawal identity: %v", err)
+				}
+				if attempt == 3 {
+					stop = p.Pending[0]
+					return nil
+				}
+				if p.Pending[0] != stop {
+					t.Fatal("replaced pending stop")
+				}
+				if _, err := db.Exec("UPDATE jobs SET phase='cancelling' WHERE id=?", jobID); err != nil {
+					t.Fatal(err)
+				}
+				cancelled = true
+				return recheck()
+			})
+			if (attempt == 3 && checkErr != nil) || (attempt == 4 && (!cancelled || checkErr == nil)) || stop.WriterAttempt != 3 {
+				t.Fatalf("stop check attempt %d: %v", attempt, checkErr)
+			}
+			var receipts int
+			if err := db.QueryRow("SELECT count(*) FROM application_lifecycle_effect_receipts WHERE job_id=? AND boundary='stop'", jobID).Scan(&receipts); err != nil || receipts != 0 {
+				t.Fatalf("unexpected stop receipt: %v", err)
+			}
+			data, err := os.ReadFile(path)
+			defer clear(data)
+			if err != nil || !bytes.Equal(frozen, data) || len(r.effects) != effects+5 {
+				t.Fatal("stop gate changed gateway")
 			}
 		}()
 	}

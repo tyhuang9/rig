@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 
 	"github.com/hostd/hostd/internal/appaccess"
 	"github.com/hostd/hostd/internal/database"
@@ -41,6 +42,30 @@ func (r *Repository) RetainWithdrawal(ctx context.Context, claim WorkerClaim, an
 // fence and unresolved starts in one short transaction. The gateway repeats
 // it after preparing a proposal. Neither snapshot is an effect permit.
 func (r *Repository) ReadWithdrawalProgress(ctx context.Context, claim WorkerClaim) (WorkerProgress, error) {
+	return r.readGatewayProgress(ctx, claim, BoundaryWithdraw)
+}
+
+// ReadStopProgress returns an exact guarded stop snapshot. The gateway must
+// prove current traffic absence even when the withdrawal receipt is present.
+func (r *Repository) ReadStopProgress(ctx context.Context, claim WorkerClaim) (WorkerProgress, error) {
+	return r.readGatewayProgress(ctx, claim, BoundaryStop)
+}
+
+// ReadStopDeliveryProgress selects only the two recoverable boundaries
+// of an operation that actually includes a stop. A stopped Restart goes
+// directly from withdrawal to start and cannot enter this dispatcher.
+func (r *Repository) ReadStopDeliveryProgress(ctx context.Context, claim WorkerClaim) (WorkerProgress, error) {
+	progress, err := r.readGatewayProgress(ctx, claim, BoundaryWithdraw, BoundaryStop)
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	if !progress.Operation.includesStop() || progress.Operation.Pins.Route.SelectedLineageKind != "gateway_rebind" {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	return progress, nil
+}
+
+func (r *Repository) readGatewayProgress(ctx context.Context, claim WorkerClaim, boundaries ...Boundary) (WorkerProgress, error) {
 	leave, err := r.enterWorkerScope(ctx, claim)
 	if err != nil {
 		return WorkerProgress{}, err
@@ -55,7 +80,7 @@ func (r *Repository) ReadWithdrawalProgress(ctx context.Context, claim WorkerCla
 	if err != nil {
 		return WorkerProgress{}, err
 	}
-	if progress.Boundary != BoundaryWithdraw || progress.Operation.Pins.Route.Version != RouteAnchorVersionV2 {
+	if !slices.Contains(boundaries, progress.Boundary) || progress.Operation.Pins.Route.Version != RouteAnchorVersionV2 {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
 	if err := tx.Commit(); err != nil {

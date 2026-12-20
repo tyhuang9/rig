@@ -71,30 +71,10 @@ type gatewayWithdrawalJournal interface {
 	CommitWithdrawal(context.Context, applifecycle.WorkerClaim, applifecycle.WithdrawalObservation) error
 }
 
-// The worker already owns the outer deployment-effects lease. Keep both
-// gateway locks through receipt commit, including retries after process loss.
-// Never expose a proof for submission in a later worker attempt.
-func (d gatewayWithdrawalDriver) withdraw(ctx context.Context, repo gatewayWithdrawalJournal,
-	claim applifecycle.WorkerClaim,
-) (result error) {
+// The caller holds both gateway locks and the effects lease across the
+// protected replacement, SQL receipt and the following stop admission.
+func (d gatewayWithdrawalDriver) withdrawLocked(ctx context.Context, repo gatewayWithdrawalJournal, claim applifecycle.WorkerClaim) error {
 	m := d.manager
-	if m == nil || repo == nil || claim.JobID() == "" || claim.Attempt() < 1 {
-		return gatewayCurrentPhysicalDriverError(ctx)
-	}
-	leave, err := deploymenteffects.EnterScope(ctx, m.options.WorkingDirectory)
-	if err != nil {
-		return gatewayCurrentPhysicalDriverError(ctx)
-	}
-	defer leave()
-	unlock, err := m.lockGateway(ctx)
-	if err != nil {
-		return gatewayCurrentPhysicalDriverError(ctx)
-	}
-	defer func() {
-		if unlock() != nil {
-			result = gatewayCurrentPhysicalDriverError(ctx)
-		}
-	}()
 	observation, err := d.recordLocked(ctx, repo, claim)
 	if err != nil || ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() ||
 		repo.CommitWithdrawal(ctx, claim, observation) != nil {
