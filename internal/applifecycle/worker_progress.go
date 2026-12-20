@@ -54,7 +54,7 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 		  AND t.revision_number=h.revision_number AND t.desired_state=h.desired_state AND t.created_at=h.updated_at
 		JOIN generated_runtime_active_heads a ON a.app_id=o.app_id AND a.deployment_id=o.deployment_id
 		  AND a.generation=o.active_generation AND a.release_id=o.release_id AND a.slot=o.slot
-		WHERE o.job_id=? AND j.status='running' AND j.attempt=?`, claim.JobID(), claim.Attempt()).Scan(&appID, &revision)
+		WHERE o.job_id=? AND j.status='running' AND j.phase<>'cancelling' AND j.attempt=?`, claim.JobID(), claim.Attempt()).Scan(&appID, &revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}

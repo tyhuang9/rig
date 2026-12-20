@@ -223,6 +223,19 @@ func TestWorkerRunningStartRefusesUncertainObservation(t *testing.T) {
 			t.Fatal("foreign runtime reached inspection")
 		}
 	})
+	t.Run("cancelling phase on a running job", func(t *testing.T) {
+		f := newStartRecovery(t, 1)
+		f.setAll("running")
+		f.runner.armAfterNextObservation(func() {
+			f.runner.afterObserve = func() {
+				mustExec(t, f.db, `UPDATE jobs SET phase='cancelling' WHERE id=?`, f.operation.JobID)
+			}
+		})
+		if n, err := f.adapter.ReconcileRunningStarts(f.ctx, f.claim); !errors.Is(err, applifecycle.ErrEffectNotAuthorized) || n != 0 {
+			t.Fatalf("cancellation during observation: n=%d err=%v", n, err)
+		}
+		requireStartReceipts(t, f, 0)
+	})
 	t.Run("incomplete roster and invalid scope", func(t *testing.T) {
 		f := newRetainedAdapterFixture(t, 2, applifecycle.Restart, applifecycle.BaselineStopped)
 		writeAdapterEffect(t, f, applifecycle.BoundaryWithdraw, "", applifecycle.EffectObservationOnly, applifecycle.OutcomeRoutesAbsent)
