@@ -1009,6 +1009,147 @@ func cloneGatewayRebindHistoryEntry(value *appaccess.GatewayRebindHistoryEntry) 
 	return &copy
 }
 
+func TestGeneratedDomainStartupAccountsPendingRouteAfterCompletedRebind(t *testing.T) {
+	fixture := newGeneratedRoutePreviousGatewayCurrentClearFixture(t)
+	fixture.installPending(t)
+	protected := generatedRoutePreviousGatewayCurrentSnapshotFor(t, fixture).protected
+	var database deployments.GeneratedDomainStartupSnapshot
+	database.Gateway.Rebind = routeOperationCommittedSnapshot(fixture.fixture)
+	group := generatedDomainColdPreviousProtectedModeGroup(t, fixture.sealed)
+	database.Runtime.Deployments = []generatedruntimestate.GeneratedDomainStartupDeployment{{
+		AppID: group.pins.applicationID(), DeploymentID: group.pins.deploymentID, ReleaseID: group.pins.releaseID,
+		CandidateSlot: group.pins.candidateSlot, Phase: group.snapshot.runtime.phase,
+	}}
+	grants := gatewayCurrentStartupGrants(t, fixture.transition.Before)
+	database.Gateway.Grants = generatedDomainGrantStartupSnapshot(grants)
+	for i, grant := range grants {
+		claim := &database.Gateway.Grants.Claims[i]
+		claim.EffectiveProfile = *database.Gateway.Rebind.CurrentProfile
+		claim.CurrentGatewaySource = grant.CurrentBinding.GatewaySource
+		claim.TransferChain = grant.CurrentBinding.TransferChain
+		claim.TransferChainTipDigest = grant.CurrentBinding.TransferChainTipDigest
+		claim.TerminalReceiptDigest = grant.CurrentBinding.TerminalReceiptDigest
+	}
+	claims, err := validateGatewayV2LANAccessStartupClaims(GatewayLANGrantStartupClaims(database.Gateway.Grants), nil)
+	if err != nil || len(grants) == 0 || !protected.hasRebind || len(protected.rebindArtifacts) == 0 {
+		t.Fatalf("missing transferred grant or completed rebind: %v", err)
+	}
+	if recoveries, ok := generatedDomainCurrentLANRecoveries(database, fixture.transition.Pending, claims); !ok || len(recoveries) != 0 {
+		t.Fatal("valid route switch unexpectedly requires LAN recovery")
+	}
+	// No stable gateway or ordinary admission is allowed until cold accounting
+	// has bound the switch to the exact successor and attested the live route.
+	stable, err := resolveGeneratedDomainGatewayExpectation(database, protected)
+	if err != nil || stable.kind != generatedDomainGatewayNone {
+		t.Fatalf("pending switch selected stable gateway %v: %v", stable.kind, err)
+	}
+	classification, err := classifyGeneratedDomainStartup(database, protected, generatedDomainDockerStartupSnapshot{cold: true})
+	if err != nil || classification.disposition != generatedDomainStartupRefused ||
+		classification.reason != generatedDomainStartupReasonColdAccounting || len(classification.recovery) != 0 {
+		t.Fatalf("pending route did not reach cold accounting: %#v, %v", classification, err)
+	}
+	evidence, found, err := generatedDomainColdPendingActivation(database, protected, []generatedDomainColdGroup{group})
+	if err != nil || !found || !evidence.beforeActivation || evidence.successorDeployment != group.pins.deploymentID ||
+		!reflect.DeepEqual(evidence.transition, fixture.sealed) {
+		t.Fatalf("exact successor not recovered: found=%t error=%v", found, err)
+	}
+	if _, found, err := generatedDomainColdPendingActivation(database, protected, nil); found || err == nil {
+		t.Fatal("history alone authorized a route switch without the successor group")
+	}
+	t.Run("no current commit event", func(t *testing.T) {
+		crossed := database
+		crossed.Gateway.Rebind.CurrentDatabaseCommittedEvent = nil
+		generatedDomainAssertRecoveryRefused(t, crossed, protected)
+	})
+	t.Run("missing protected terminal", func(t *testing.T) {
+		crossed := protected
+		crossed.terminals = nil
+		generatedDomainAssertRecoveryRefused(t, database, crossed)
+	})
+	t.Run("other recovery still required", func(t *testing.T) {
+		crossed := database
+		crossed.Gateway.Grants.Claims = append([]appaccess.AppAccessGrantStartupClaim(nil), database.Gateway.Grants.Claims...)
+		crossed.Gateway.Grants.Claims[0].ApproverIsAdministrator = false
+		generatedDomainAssertRecoveryRefused(t, crossed, protected)
+	})
+	t.Run("crossed transfer", func(t *testing.T) {
+		crossed := database
+		crossed.Gateway.Rebind.CurrentTransfers = nil
+		generatedDomainAssertRecoveryRefused(t, crossed, protected)
+	})
+	t.Run("ambiguous current", func(t *testing.T) {
+		crossed := protected
+		crossed.currentV1 = map[string]gatewayCurrentRouteState{
+			"first": fixture.transition.Pending, "second": fixture.transition.Pending,
+		}
+		generatedDomainAssertRecoveryRefused(t, database, crossed)
+	})
+	t.Run("unconfirmed LAN disable", func(t *testing.T) {
+		disable := disableRequestForGrant(t, grants[0].Request)
+		transition, err := gatewayCurrentDisableTransition(fixture.transition.Before, disable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		crossed := protected
+		crossed.currentV1 = map[string]gatewayCurrentRouteState{"current": transition.Pending}
+		if generatedDomainCompletedRebindHistoryMatchesCurrent(database, crossed, true) {
+			t.Fatal("LAN disable was mistaken for an ordinary pending switch")
+		}
+		generatedDomainAssertRecoveryRefused(t, database, crossed)
+	})
+	t.Run("incomplete transition", func(t *testing.T) {
+		crossed := protected
+		state := cloneGatewayCurrentRouteState(fixture.transition.Pending)
+		state.Revision = 1
+		digest, err := gatewayCurrentRouteStateDigest(state)
+		state.Digest = digest
+		if err != nil {
+			t.Fatal(err)
+		}
+		crossed.currentV1 = map[string]gatewayCurrentRouteState{"current": state}
+		generatedDomainAssertRecoveryRefused(t, database, crossed)
+	})
+	successor := database.Runtime.Deployments[0]
+	type rows = []generatedruntimestate.GeneratedDomainStartupDeployment
+	otherApp, wrongSlot, early, finished := successor, successor, successor, successor
+	otherApp.AppID = "other"
+	wrongSlot.CandidateSlot = string(fixture.request.FromSlot)
+	early.Phase, finished.Phase = generatedruntimestate.PhaseWaitingHealth, generatedruntimestate.PhaseSucceeded
+	for _, test := range []struct {
+		name        string
+		deployments rows
+	}{
+		{"other app", rows{otherApp}},
+		{"wrong slot", rows{wrongSlot}},
+		{"before switch", rows{early}},
+		{"already finished", rows{finished}},
+		{"duplicate successor", rows{successor, successor}},
+		{"missing successor", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			crossed := database
+			crossed.Runtime.Deployments = test.deployments
+			generatedDomainAssertRecoveryRefused(t, crossed, protected)
+		})
+	}
+	t.Run("draining still requires activation receipt", func(t *testing.T) {
+		draining := database
+		entry := successor
+		entry.Phase = generatedruntimestate.PhaseDraining
+		draining.Runtime.Deployments = []generatedruntimestate.GeneratedDomainStartupDeployment{entry}
+		got, err := classifyGeneratedDomainStartup(draining, protected, generatedDomainDockerStartupSnapshot{cold: true})
+		if err != nil || got.disposition != generatedDomainStartupRefused || got.reason != generatedDomainStartupReasonColdAccounting {
+			t.Fatalf("draining route did not require cold accounting: %#v, %v", got, err)
+		}
+		missing := group
+		missing.selfHead = true
+		missing.snapshot.runtime.phase = entry.Phase
+		if _, found, err := generatedDomainColdPendingActivation(draining, protected, []generatedDomainColdGroup{missing}); found || err == nil {
+			t.Fatal("accepted draining switch without a committed activation")
+		}
+	})
+}
+
 func TestGeneratedDomainStartupRefusesEveryColdCensus(t *testing.T) {
 	cases := []struct {
 		name      string
