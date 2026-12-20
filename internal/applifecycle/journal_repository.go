@@ -356,6 +356,10 @@ type effectSpec struct {
 	outcome Outcome
 }
 
+func (op Operation) includesStop() bool {
+	return op.Action == Stop || op.Action == Restart && op.Pins.BaselineDisposition == BaselineRunning
+}
+
 func effectSpecs(operation Operation) ([]effectSpec, error) {
 	components := operation.Pins.Components
 	result := make([]effectSpec, 0, 2*len(components)+4)
@@ -365,7 +369,7 @@ func effectSpecs(operation Operation) ([]effectSpec, error) {
 	if !(operation.Action == Start && operation.Pins.BaselineDisposition == BaselineRunning) {
 		add(BoundaryWithdraw, "", modeForOperation(operation, BoundaryWithdraw), OutcomeRoutesAbsent)
 	}
-	if operation.Action == Stop || operation.Action == Restart && operation.Pins.BaselineDisposition == BaselineRunning {
+	if operation.includesStop() {
 		for _, component := range components {
 			add(BoundaryStop, component.Name, modeForOperation(operation, BoundaryStop), OutcomeContainerStopped)
 		}

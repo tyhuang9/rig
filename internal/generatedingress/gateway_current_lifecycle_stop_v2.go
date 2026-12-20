@@ -11,7 +11,7 @@ import (
 )
 
 // WithRetainedStopGateway holds the selected domain and both gateway locks for
-// one stop roster. The synchronous worker must recheck immediately before each
+// withdrawal and the stop roster. The synchronous worker must check before each
 // command and receipt batch. No route projection or reusable permit escapes.
 func (domain *GeneratedDomain) WithRetainedStopGateway(ctx context.Context, db *sql.DB,
 	claim applifecycle.WorkerClaim, run func(recheck func() error) error,
@@ -24,7 +24,7 @@ func (domain *GeneratedDomain) WithRetainedStopGateway(ctx context.Context, db *
 	}
 	repo := applifecycle.New(db)
 	// Prove the worker and matching effects lease before daemon inspection.
-	if _, err := repo.ReadStopProgress(ctx, claim); err != nil {
+	if _, err := repo.ReadStopDeliveryProgress(ctx, claim); err != nil {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	m := domain.Gateway()
@@ -33,14 +33,21 @@ func (domain *GeneratedDomain) WithRetainedStopGateway(ctx context.Context, db *
 		return err
 	}
 	defer leave()
-	return newGatewayWithdrawalObserver(m).withStopGateway(ctx, repo, claim, run)
+	driver := gatewayWithdrawalDriver{newGatewayWithdrawalObserver(m)}
+	return driver.withStopGateway(ctx, repo, claim, run)
 }
 
 type gatewayStopReader interface {
 	ReadStopProgress(context.Context, applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error)
 }
 
-func (d gatewayWithdrawalObserver) withStopGateway(ctx context.Context, repo gatewayStopReader,
+type gatewayStopJournal interface {
+	gatewayWithdrawalJournal
+	gatewayStopReader
+	ReadStopDeliveryProgress(context.Context, applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error)
+}
+
+func (d gatewayWithdrawalDriver) withStopGateway(ctx context.Context, repo gatewayStopJournal,
 	claim applifecycle.WorkerClaim, run func(func() error) error,
 ) (result error) {
 	m := d.manager
@@ -62,6 +69,23 @@ func (d gatewayWithdrawalObserver) withStopGateway(ctx context.Context, repo gat
 			result = gatewayCurrentPhysicalDriverError(ctx)
 		}
 	}()
+
+	// Re-read under both gateway locks. Never infer a pending withdrawal
+	// from failure to read a stop, or fall back to applying it after receipt.
+	p, err := repo.ReadStopDeliveryProgress(ctx, claim)
+	if err != nil || p.Operation.JobID != claim.JobID() || ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
+		return gatewayCurrentPhysicalDriverError(ctx)
+	}
+	switch p.Boundary {
+	case applifecycle.BoundaryWithdraw:
+		if err := d.withdrawLocked(ctx, repo, claim); err != nil {
+			return err
+		}
+	case applifecycle.BoundaryStop:
+		// Recovery begins with fresh observation below.
+	default:
+		return gatewayCurrentPhysicalDriverError(ctx)
+	}
 
 	// Quiesce any in-flight check before unlocking and reject saved callbacks.
 	var mu sync.Mutex

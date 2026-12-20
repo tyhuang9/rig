@@ -11,7 +11,7 @@ import (
 )
 
 type stopProgressReader struct {
-	progress applifecycle.WorkerProgress
+	*withdrawalRecordingJournal
 	reads    int
 	refuseAt int
 }
@@ -48,13 +48,14 @@ func TestGatewayCurrentLifecycleStopGateway(t *testing.T) {
 		p.CompletedWithdrawal = &p.Pending[0]
 		p.Pending = nil
 		p.Boundary = applifecycle.BoundaryStop
-		return &stopProgressReader{progress: p}
+		return &stopProgressReader{withdrawalRecordingJournal: &withdrawalRecordingJournal{gatewayWithdrawalTestRepository: &gatewayWithdrawalTestRepository{progress: p}}}
 	}
 	claim, err := applifecycle.WorkerClaimFor(jobs.Job{ID: progress.Operation.JobID, Attempt: 2, Status: string(jobs.Running)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, r := withdrawalTestObserver(t, f, target, plan.Effective)
+	observer, r := withdrawalTestObserver(t, f, target, plan.Effective)
+	d := gatewayWithdrawalDriver{observer}
 	repo := stopReader(progress)
 	var saved func() error
 	if err := d.withStopGateway(ctx, repo, claim, func(check func() error) error { saved = check; return check() }); err != nil || saved == nil {
@@ -75,7 +76,17 @@ func TestGatewayCurrentLifecycleStopGateway(t *testing.T) {
 			t.Fatal("invalid worker accepted")
 		}
 	}
+	beforeRefusal := len(r.requests)
 	refuse(context.Background(), repo)
+	blocked := stopReader(progress)
+	blocked.blocked = true
+	refuse(ctx, blocked)
+	later := stopReader(progress)
+	later.progress.Boundary = applifecycle.BoundaryStart
+	refuse(ctx, later)
+	if len(r.requests) != beforeRefusal {
+		t.Fatal("invalid boundary reached Docker")
+	}
 	stale := stopReader(progress)
 	stale.refuseAt = 2
 	refuse(ctx, stale)

@@ -8,7 +8,8 @@ import (
 	"github.com/hostd/hostd/internal/generatedingress"
 )
 
-// DispatchStops handles only the stop boundary of a withdrawn rebind app.
+// DispatchStops withdraws traffic and stops a generated rebind app, or
+// resumes at its first incomplete step. The count excludes withdrawal.
 // The worker owns the outer effects lease. Report committed receipts even
 // if the next component fails. Never start, remove, or publish anything.
 func (r *Retained) DispatchStops(ctx context.Context, claim applifecycle.WorkerClaim,

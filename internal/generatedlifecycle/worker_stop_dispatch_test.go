@@ -11,13 +11,21 @@ import (
 	"github.com/hostd/hostd/internal/generatedingress"
 )
 
-func stopDispatchFixture(t *testing.T, action applifecycle.Action, baseline applifecycle.BaselineDisposition) *retainedAdapterFixture {
-	t.Helper()
+func stopDispatchAnchor() applifecycle.AppRouteAnchor {
 	anchor := withdrawalTestAnchor()
 	anchor.SelectedLineageKind = "gateway_rebind"
 	anchor.SelectedLineageGeneration = 1
 	anchor.SelectedLineageTerminalDigest, anchor.SelectedLineageJournalDigest = anchor.SelectedLineageJournalDigest, ""
+	return anchor
+}
+
+func stopDispatchFixture(t *testing.T, action applifecycle.Action, baseline applifecycle.BaselineDisposition) *retainedAdapterFixture {
+	t.Helper()
+	anchor := stopDispatchAnchor()
 	f := newRetainedAdapterFixtureWithRoute(t, 2, action, baseline, anchor)
+	if p, err := f.repo.ReadStopDeliveryProgress(f.ctx, f.claim); err != nil || p.Boundary != applifecycle.BoundaryWithdraw {
+		t.Fatalf("initial stop delivery: %v", err)
+	}
 	p, err := f.repo.RetainWithdrawal(f.ctx, f.claim, anchor)
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +38,9 @@ func stopDispatchFixture(t *testing.T, action applifecycle.Action, baseline appl
 		Attempt: f.claim.Attempt(), IntentDigest: intent.RequestDigest, RouteDigest: strings.Repeat("e", 64),
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if p, err := f.repo.ReadStopDeliveryProgress(f.ctx, f.claim); err != nil || p.Boundary != applifecycle.BoundaryStop {
+		t.Fatalf("stop after receipt: %v", err)
 	}
 	if baseline == applifecycle.BaselineRunning {
 		f.setAll("running")
@@ -90,6 +101,9 @@ func TestWorkerStopDispatchRetry(t *testing.T) {
 	}
 	if n, err := f.adapter.dispatchStops(f.ctx, claim, time.Second, func() error { return nil }); n != 0 || err == nil {
 		t.Fatal("replayed completed stop roster")
+	}
+	if _, err := f.repo.ReadStopDeliveryProgress(f.ctx, claim); !errors.Is(err, applifecycle.ErrEffectNotAuthorized) {
+		t.Fatalf("start admitted: %v", err)
 	}
 	requireStopHistory(t, f, 2, 2, 2)
 }
@@ -164,4 +178,31 @@ func TestWorkerStopDispatchRequiresSelectedDomain(t *testing.T) {
 		t.Fatal("invalid grace was accepted")
 	}
 	requireStopHistory(t, f, 0, 0, 0)
+}
+
+func TestWorkerStopDispatchAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		action   applifecycle.Action
+		baseline applifecycle.BaselineDisposition
+		anchor   applifecycle.AppRouteAnchor
+	}{
+		{"start", applifecycle.Start, applifecycle.BaselineStopped, stopDispatchAnchor()},
+		{"restart stopped", applifecycle.Restart, applifecycle.BaselineStopped, stopDispatchAnchor()},
+		{"upgrade", applifecycle.Stop, applifecycle.BaselineRunning, withdrawalTestAnchor()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetainedAdapterFixtureWithRoute(t, 1, tc.action, tc.baseline, tc.anchor)
+			if p, err := f.repo.ReadWithdrawalProgress(f.ctx, f.claim); err != nil || p.Boundary != applifecycle.BoundaryWithdraw {
+				t.Fatalf("expected pending withdrawal: %v", err)
+			}
+			if _, err := f.repo.ReadStopDeliveryProgress(f.ctx, f.claim); !errors.Is(err, applifecycle.ErrEffectNotAuthorized) {
+				t.Fatalf("unexpected stop admission: %v", err)
+			}
+			if n, err := f.adapter.DispatchStops(f.ctx, f.claim, f.domain, time.Second); n != 0 || err == nil {
+				t.Fatal("entered stop dispatch")
+			}
+			requireWithdrawalJournal(t, f, 0)
+		})
+	}
 }

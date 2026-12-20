@@ -5,6 +5,7 @@ package generatedingress
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -51,7 +52,7 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 	var frozen []byte
 	var stop applifecycle.Intent
 	defer func() { clear(frozen) }()
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= 4; attempt++ {
 		func() {
 			m := freshGatewayRebindRecoveryManager(f.manager)
 			ctx := context.Background()
@@ -148,7 +149,15 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 			d.hostProbe, d.containerProbe, d.servingProbe = r.hostProbe, r.containerProbe, r.hostProbe
 			if attempt < 3 {
 				journal := &interruptedWithdrawalJournal{Repository: repo}
-				withdrawErr := d.withdraw(ctx, journal, claim)
+				interrupted := errors.New("lost worker at stop handoff")
+				entered := false
+				withdrawErr := d.withStopGateway(ctx, journal, claim, func(check func() error) error {
+					entered = true
+					if err := check(); err != nil {
+						return err
+					}
+					return interrupted
+				})
 				progress, err := repo.ReadWorkerProgress(ctx, claim)
 				if err != nil {
 					t.Fatal(err)
@@ -162,11 +171,11 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 					t.Fatalf("attempt %d issued cumulative %d effects, boundary %s, withdrawal error %v", attempt, len(r.effects)-effects, progress.Boundary, withdrawErr)
 				}
 				if attempt == 1 {
-					if !journal.interrupted || withdrawErr == nil || progress.Boundary != applifecycle.BoundaryWithdraw || len(progress.Pending) != 1 {
+					if entered || !journal.interrupted || withdrawErr == nil || progress.Boundary != applifecycle.BoundaryWithdraw || len(progress.Pending) != 1 {
 						t.Fatalf("receipt interruption=%t did not leave one intent", journal.interrupted)
 					}
 					frozen = bytes.Clone(data)
-				} else if withdrawErr != nil || progress.Boundary != applifecycle.BoundaryStop || len(progress.Missing) != 1 || !bytes.Equal(frozen, data) {
+				} else if !entered || !errors.Is(withdrawErr, interrupted) || progress.Boundary != applifecycle.BoundaryStop || len(progress.Missing) != 1 || !bytes.Equal(frozen, data) {
 					t.Fatalf("read-only recovery did not advance to stop: %v", withdrawErr)
 				}
 				var intents, receipts int
@@ -176,12 +185,10 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 					t.Fatalf("unexpected journal: %v", err)
 				}
 
-				if attempt == 1 {
-					return
-				}
+				return
 			}
-			// Attempt two retains a stop roster. Resume the very same roster
-			// with a new owner, manager and connection on attempt three.
+			// Attempt three resumes after withdrawal but before retaining stops.
+			// Attempt four must see that roster under a new worker and owner.
 			if _, err := repo.ReadWithdrawalProgress(ctx, claim); err == nil {
 				t.Fatal("receipt allowed withdrawal again")
 			}
@@ -198,10 +205,10 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 					t.Fatalf("stop roster: %v", err)
 				}
 				intent, err := p.StopWithdrawal()
-				if err != nil || intent.WriterAttempt != 1 || p.Pending[0].WriterAttempt != 2 {
+				if err != nil || intent.WriterAttempt != 1 || p.Pending[0].WriterAttempt != 3 {
 					t.Fatalf("withdrawal identity: %v", err)
 				}
-				if attempt == 2 {
+				if attempt == 3 {
 					stop = p.Pending[0]
 					return nil
 				}
@@ -214,7 +221,7 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 				cancelled = true
 				return recheck()
 			})
-			if (attempt == 2 && checkErr != nil) || (attempt == 3 && (!cancelled || checkErr == nil)) || stop.WriterAttempt != 2 {
+			if (attempt == 3 && checkErr != nil) || (attempt == 4 && (!cancelled || checkErr == nil)) || stop.WriterAttempt != 3 {
 				t.Fatalf("stop check attempt %d: %v", attempt, checkErr)
 			}
 			var receipts int

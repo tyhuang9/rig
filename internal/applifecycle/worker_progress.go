@@ -40,8 +40,7 @@ func (p WorkerProgress) PendingWithdrawal() (Intent, error) {
 // StopWithdrawal is historical identity for fresh physical observation.
 // A completed receipt cannot be presented again as a pending withdrawal.
 func (p WorkerProgress) StopWithdrawal() (Intent, error) {
-	if p.Complete || p.Boundary != BoundaryStop || p.CompletedWithdrawal == nil ||
-		(p.Operation.Action != Stop && !(p.Operation.Action == Restart && p.Operation.Pins.BaselineDisposition == BaselineRunning)) {
+	if p.Complete || p.Boundary != BoundaryStop || p.CompletedWithdrawal == nil || !p.Operation.includesStop() {
 		return Intent{}, ErrInvalidEffect
 	}
 	return p.validateWithdrawal(*p.CompletedWithdrawal)

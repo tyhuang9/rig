@@ -26,8 +26,24 @@ func (r *withdrawalRecordingJournal) CommitWithdrawal(_ context.Context, claim a
 	if r.fail {
 		return errGatewayWithdrawalPlan
 	}
-	r.progress.Complete = true
+	r.progress.CompletedWithdrawal = &r.progress.Pending[0]
+	r.progress.Pending = nil
+	r.progress.Boundary = applifecycle.BoundaryStop
 	return nil
+}
+
+func (r *withdrawalRecordingJournal) ReadStopDeliveryProgress(context.Context, applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error) {
+	if r.blocked {
+		return applifecycle.WorkerProgress{}, applifecycle.ErrEffectNotAuthorized
+	}
+	return r.progress, nil
+}
+
+func (r *withdrawalRecordingJournal) ReadStopProgress(ctx context.Context, claim applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error) {
+	if r.progress.Boundary != applifecycle.BoundaryStop {
+		return applifecycle.WorkerProgress{}, applifecycle.ErrEffectNotAuthorized
+	}
+	return r.ReadStopDeliveryProgress(ctx, claim)
 }
 
 func TestGatewayCurrentLifecycleWithdrawalRecordRecovery(t *testing.T) {
@@ -49,10 +65,17 @@ func TestGatewayCurrentLifecycleWithdrawalRecordRecovery(t *testing.T) {
 	r := &withdrawalExecutor{gatewayCurrentPhysicalExecutor: runner, t: t}
 	f.manager.runner = r
 	d := gatewayWithdrawalDriver{observer}
-	if d.withdraw(context.Background(), repo, claimFor(1)) == nil || repo.retains != 0 || len(r.requests) != 0 {
+	delivered := 0
+	deliver := func(ctx context.Context, attempt int) error {
+		return d.withStopGateway(ctx, repo, claimFor(attempt), func(check func() error) error {
+			delivered++
+			return check()
+		})
+	}
+	if deliver(context.Background(), 1) == nil || repo.retains != 0 || len(r.requests) != 0 {
 		t.Fatal("missing effects lease reached gateway")
 	}
-	if d.withdraw(ctx, repo, claimFor(1)) == nil || len(repo.observations) != 1 || len(r.effects) != 5 || repo.retains != 1 {
+	if deliver(ctx, 1) == nil || len(repo.observations) != 1 || len(r.effects) != 5 || repo.retains != 1 {
 		t.Fatalf("expected failed SQL commit after protected write, observations=%d effects=%d retains=%d", len(repo.observations), len(r.effects), repo.retains)
 	}
 	store, err := newGatewayCurrentRouteStateV2StoreForOrigin(f.dataRoot, state.Lineage, gatewayCurrentRouteOriginForStateV2(state))
@@ -76,20 +99,23 @@ func TestGatewayCurrentLifecycleWithdrawalRecordRecovery(t *testing.T) {
 	d = gatewayWithdrawalDriver{observer}
 	good := r.live
 	r.live = gatewayCurrentProjectionV2ConfigBytes(t, state)
-	if d.withdraw(ctx, repo, claimFor(2)) == nil || len(repo.observations) != 1 || len(r.effects) != 0 {
+	if deliver(ctx, 2) == nil || len(repo.observations) != 1 || len(r.effects) != 0 {
 		t.Fatal("recovered protected state authorized unjournaled repair")
 	}
 	r.live = good
-	if err := d.withdraw(ctx, repo, claimFor(2)); err != nil || len(repo.observations) != 2 ||
+	if delivered != 0 {
+		t.Fatal("stop invoked after refused withdrawal")
+	}
+	if err := deliver(ctx, 2); err != nil || delivered != 1 || len(repo.observations) != 2 ||
 		repo.retains != 1 || len(r.effects) != 0 {
 		t.Fatalf("read-only retry changed history: %v", err)
 	}
 	for i, observation := range repo.observations {
-		if observation.IntentDigest != repo.progress.Pending[0].RequestDigest || observation.Attempt != i+1 || observation.RouteDigest != saved.Digest {
+		if observation.IntentDigest != repo.progress.CompletedWithdrawal.RequestDigest || observation.Attempt != i+1 || observation.RouteDigest != saved.Digest {
 			t.Fatal("receipt evidence does not bind current attempt, intent and route")
 		}
 	}
-	if d.withdraw(ctx, repo, claimFor(3)) == nil || len(repo.observations) != 2 || len(r.effects) != 0 {
+	if deliver(ctx, 3) != nil || delivered != 2 || repo.retains != 1 || len(repo.observations) != 2 || len(r.effects) != 0 {
 		t.Fatal("completed withdrawal replayed")
 	}
 	current, err := os.ReadFile(store.path)
