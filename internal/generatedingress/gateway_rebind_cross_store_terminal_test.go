@@ -370,6 +370,33 @@ func TestGatewayRebindTypedProgressReplayRejectsRehashedSemanticMismatches(t *te
 	}
 	records, _, _ := gatewayRebindTypedCompleteProgressFixture(t, fixture, checkpoint, intent, first)
 
+	t.Run("standalone matcher authenticates both inputs", func(t *testing.T) {
+		if !gatewayRebindProgressMatchesIntentV2(first, intent, nil) {
+			t.Fatal("valid first record refused")
+		}
+		stale := intent
+		stale.SuccessorProfile.PortEnd--
+		corrupt := first
+		corrupt.Digest = ""
+		if gatewayRebindProgressMatchesIntentV2(first, stale, nil) ||
+			gatewayRebindProgressMatchesIntentV2(corrupt, intent, nil) {
+			t.Fatal("accepted an unauthenticated intent or progress record")
+		}
+	})
+	t.Run("checkpoint compares every repeated route plan", func(t *testing.T) {
+		if len(records) != 17 || !gatewayRebindTypedProgressMatchesCheckpoint(intent, checkpoint, records) {
+			t.Fatal("valid complete history refused")
+		}
+		for index := 10; index < len(records); index++ {
+			crossed := append([]gatewayRebindProgressRecord(nil), records...)
+			crossed[index] = cloneGatewayRebindTypedProgressForTest(t, records[index])
+			crossed[index].TypedEffect.FinalConfigIntent.RoutePlan.Routes[0].RuntimeHead.UpdatedAt = "invalid"
+			if gatewayRebindTypedProgressMatchesCheckpoint(intent, checkpoint, crossed) {
+				t.Fatalf("invalid runtime head accepted at sequence %d", index+1)
+			}
+		}
+	})
+
 	check := func(t *testing.T, sequence uint64, mutate func(*gatewayRebindProgressRecord)) {
 		t.Helper()
 		changed := cloneGatewayRebindTypedProgressForTest(t, records[sequence-1])
@@ -729,6 +756,20 @@ func TestGatewayRebindTypedCommitTerminalScansAndSelectsActualLineage(t *testing
 		t.Fatal(err)
 	}
 	records, resources, proof := gatewayRebindTypedCompleteProgressFixture(t, fixture, checkpoint, intent, first)
+	t.Run("prefix scan validates the protected intent", func(t *testing.T) {
+		artifacts := gatewayRebindHistoryGeneration{progress: map[uint64]gatewayHistoryArtifact{
+			first.Sequence: {path: firstStore.path},
+		}}
+		got, err := scanGatewayRebindProgressForIntentV2(fixture.dataRoot, intent, checkpoint, artifacts)
+		if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0].Record, first) {
+			t.Fatalf("valid first record refused: %v", err)
+		}
+		stale := intent
+		stale.SuccessorProfile.PortEnd--
+		if got, err := scanGatewayRebindProgressForIntentV2(fixture.dataRoot, stale, checkpoint, artifacts); err == nil || len(got) != 0 {
+			t.Fatal("scanned a prefix against a changed intent with its original digest")
+		}
+	})
 	for _, record := range records[1:] {
 		progressStore, storeErr := newGatewayRebindProgressStore(fixture.dataRoot, record.Generation, record.OperationID, record.Sequence)
 		if storeErr != nil || progressStore.installExact(context.Background(), record) != nil {

@@ -1071,6 +1071,9 @@ func gatewayRebindTypedProgressMatchesCheckpoint(intent gatewayRebindProtectedIn
 	if !validGatewayRebindPredecessorCheckpoint(checkpoint) || checkpoint.sourceRef() != intent.Predecessor {
 		return false
 	}
+	// The checkpoint and runtime heads are frozen for this scan. Derive the
+	// canonical plan once, but compare every forward record that must carry it.
+	var expected *gatewayRebindTypedFinalConfigRoutePlan
 	for _, record := range progress {
 		if record.TypedRollback != nil {
 			continue
@@ -1082,18 +1085,18 @@ func gatewayRebindTypedProgressMatchesCheckpoint(intent gatewayRebindProtectedIn
 			return false
 		}
 		plan := record.TypedEffect.FinalConfigIntent.RoutePlan
-		heads := make([]appaccess.GatewayRebindRuntimeHead, len(plan.Routes))
-		for index, route := range plan.Routes {
-			updatedAt, err := time.Parse(time.RFC3339Nano, route.RuntimeHead.UpdatedAt)
+		if expected == nil {
+			heads, err := gatewayRebindTypedRuntimeHeads(plan.Routes)
 			if err != nil {
 				return false
 			}
-			heads[index] = appaccess.GatewayRebindRuntimeHead{AppID: route.RuntimeHead.AppID,
-				DeploymentID: route.RuntimeHead.DeploymentID, ReleaseID: route.RuntimeHead.ReleaseID,
-				Slot: route.RuntimeHead.Slot, Generation: route.RuntimeHead.Generation, UpdatedAt: updatedAt}
+			canonical, err := gatewayRebindTypedFinalConfigRoutePlanBuild(intent, checkpoint, heads)
+			if err != nil {
+				return false
+			}
+			expected = &canonical
 		}
-		expected, err := gatewayRebindTypedFinalConfigRoutePlanBuild(intent, checkpoint, heads)
-		if err != nil || !reflect.DeepEqual(expected, plan) {
+		if !reflect.DeepEqual(*expected, plan) {
 			return false
 		}
 	}
