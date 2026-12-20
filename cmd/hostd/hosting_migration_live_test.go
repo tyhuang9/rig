@@ -43,8 +43,10 @@ import (
 )
 
 const (
-	migrationJourneyProject = "rig-migration-journey-test"
-	migrationJourneyNetwork = "rig-migration-journey-external"
+	// The cold-start census reserves rig-migration- for managed objects. Keep
+	// the external Compose containers, volumes and network outside that prefix.
+	migrationJourneyProject = "external-migration-journey-test"
+	migrationJourneyNetwork = "external-migration-journey-network"
 	migrationJourneyV2SHA   = "dddddddddddddddddddddddddddddddddddddddd"
 	migrationJourneyV3SHA   = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 )
