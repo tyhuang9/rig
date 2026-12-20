@@ -1,6 +1,6 @@
 // Package generatedlifecycle composes durable application lifecycle authority
 // with the generated runtime's retained-container primitives. It can reconcile
-// running start receipts, but creates no jobs, intents, routes or public actions.
+// running starts and journal health, but creates no jobs, routes or public actions.
 package generatedlifecycle
 
 import (
