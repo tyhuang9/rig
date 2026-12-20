@@ -1317,10 +1317,10 @@ func TestGeneratedDomainColdMigrationUncertaintyHistoryReconstructsNoEffectSucce
 }
 
 func TestGeneratedDomainColdRuntimeBoundary(t *testing.T) {
-	if !generatedDomainRegistryIsolated(t) {
-		return
-	}
 	t.Run("no_effect_successor_resumes_with_one_capacity_charge", func(t *testing.T) {
+		if !generatedDomainRegistryIsolated(t) {
+			return
+		}
 		generatedDomainConstructionCase(t, func(t *testing.T) {
 			identity := newGeneratedDomainIdentityFixture(t)
 			migration := newGeneratedMigrationFixtureOnDomainWithComponents(t, identity, []string{"api"}, []string{"api"})
@@ -1574,6 +1574,9 @@ func TestGeneratedDomainColdRuntimeBoundary(t *testing.T) {
 		})
 	})
 	t.Run("retained_risk_resumes_without_a_second_capacity_charge", func(t *testing.T) {
+		if !generatedDomainRegistryIsolated(t) {
+			return
+		}
 		generatedDomainConstructionCase(t, func(t *testing.T) {
 			identity := newGeneratedDomainIdentityFixture(t)
 			migration := newGeneratedMigrationFixtureOnDomainWithComponents(t, identity, []string{"api"}, []string{"api"})
@@ -1707,6 +1710,9 @@ func TestGeneratedDomainColdRuntimeBoundary(t *testing.T) {
 		})
 	})
 	t.Run("initial_created_candidate_adopts_same_identity_and_starts_once_without_second_capacity_charge", func(t *testing.T) {
+		if !generatedDomainRegistryIsolated(t) {
+			return
+		}
 		generatedDomainConstructionCase(t, func(t *testing.T) {
 			identity := newGeneratedDomainIdentityFixture(t)
 			migration := newGeneratedMigrationFixtureOnDomainWithComponents(t, identity, []string{"api"}, []string{"api"})
@@ -2009,6 +2015,9 @@ func TestGeneratedDomainColdRuntimeBoundary(t *testing.T) {
 		})
 	})
 	t.Run("replacement_sequential_created_prefix_recovers_without_new_capacity_or_forged_provenance", func(t *testing.T) {
+		if !generatedDomainRegistryIsolated(t) {
+			return
+		}
 		generatedDomainConstructionCase(t, func(t *testing.T) {
 			components := []string{"api", "frontend"}
 			identity := newGeneratedDomainIdentityFixture(t)
@@ -3054,6 +3063,9 @@ func TestGeneratedDomainColdRuntimeBoundary(t *testing.T) {
 		})
 	})
 	t.Run("stopped_physical_disagreement_refuses_without_traffic", func(t *testing.T) {
+		if !generatedDomainRegistryIsolated(t) {
+			return
+		}
 		generatedDomainConstructionCase(t, func(t *testing.T) {
 			identity := newGeneratedDomainIdentityFixture(t)
 			migration := newGeneratedMigrationFixtureOnDomainWithComponents(t, identity, []string{"api"}, []string{"api"})
@@ -3155,6 +3167,9 @@ func TestGeneratedDomainColdRuntimeBoundary(t *testing.T) {
 		})
 	})
 	t.Run("activation_attempt_lineage_bounds", func(t *testing.T) {
+		if !generatedDomainRegistryIsolated(t) {
+			return
+		}
 		const (
 			appID        = "11111111-1111-4111-8111-111111111111"
 			deploymentID = "22222222-2222-4222-8222-222222222222"
@@ -3531,9 +3546,6 @@ func assertGeneratedDomainColdStartingCandidateDebt(t *testing.T,
 }
 
 func TestGeneratedDomainColdStartingCandidatePrefixPublicControls(t *testing.T) {
-	if !generatedDomainRegistryIsolated(t) {
-		return
-	}
 	for _, test := range []struct {
 		name        string
 		createOrder []string
@@ -3547,6 +3559,9 @@ func TestGeneratedDomainColdStartingCandidatePrefixPublicControls(t *testing.T) 
 			createOrder: []string{"api", "frontend"}, start: map[string]bool{"api": true, "frontend": true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if !generatedDomainRegistryIsolated(t) {
+				return
+			}
 			generatedDomainConstructionCase(t, func(t *testing.T) {
 				fixture := newGeneratedDomainColdStartingCandidatePublicFixture(t, test.createOrder, test.start)
 				domain, err := fixture.construct(t)
@@ -3558,6 +3573,9 @@ func TestGeneratedDomainColdStartingCandidatePrefixPublicControls(t *testing.T) 
 		})
 	}
 	t.Run("noncontiguous_durable_identity_refuses_before_capacity", func(t *testing.T) {
+		if !generatedDomainRegistryIsolated(t) {
+			return
+		}
 		generatedDomainConstructionCase(t, func(t *testing.T) {
 			fixture := newGeneratedDomainColdStartingCandidatePublicFixture(t,
 				[]string{"frontend"}, map[string]bool{"frontend": true})
@@ -3582,6 +3600,9 @@ func TestGeneratedDomainColdStartingCandidatePrefixPublicControls(t *testing.T) 
 		{name: "final_stopped_refuses", start: map[string]bool{"api": true, "frontend": true}, stop: "frontend"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if !generatedDomainRegistryIsolated(t) {
+				return
+			}
 			generatedDomainConstructionCase(t, func(t *testing.T) {
 				fixture := newGeneratedDomainColdStartingCandidatePublicFixture(t,
 					[]string{"api", "frontend"}, test.start)
