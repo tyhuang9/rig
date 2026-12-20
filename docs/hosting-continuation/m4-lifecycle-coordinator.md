@@ -174,10 +174,51 @@ checks. Failure after file creation retains that file and refuses success;
 retry validates it without overwriting history. There is no production caller.
 The local verification record below covers this preparation unit.
 
-Two further contracts remain necessary before general lifecycle actions:
-versioned operation anchors that represent genuine upgrade provenance, and a
-separate adoption path for gateways that have always been localhost-only. That
-path must retain real local ownership without inventing a LAN profile.
+### Lifecycle operation route evidence
+
+Migration 048 replaces the operation insert guard. It leaves the operation
+version, historical bytes, component guards and immutable history intact.
+The original six-field route can still be read and replayed. It cannot prove
+a selected V2 route. New V2 route records carry exactly one lineage proof.
+An upgrade uses its protected journal, including at generation zero. A rebind
+uses a terminal receipt at a positive generation. Generations outside the
+signed 64-bit range refuse before conversion.
+
+The gateway reader requires a live effects scope under the existing gateway
+locks. It selects protected state with the current SQL lineage and checks
+the rebind fence again before returning. The origin digest binds the profile,
+identity, network, transfer manifest and immutable source. The target digest
+covers just the application's route, retained runtime, traffic, applied
+authority and LAN binding. Other apps and the mutable global revision stay
+outside these digests. Every retained endpoint must agree with its component.
+Temporary withdrawal during restart cannot qualify as an already stopped app.
+
+The reader only establishes baseline evidence. An action still needs guarded
+worker authority, physical observations, and a recoverable transition between
+the pinned baseline and its effective route. No public action or gateway
+mutation uses this reader yet. Gateways that have always been localhost-only
+still need an adoption path that preserves ownership without a LAN profile.
+
+**Local verification on 20 December 2026** covered code at `3b7bea2` with
+Go 1.26.7. Windows passed 246 cases across the lifecycle, deployment binding
+and generated lifecycle packages, 14 selected application lifecycle database
+cases and 24 new gateway cases. Linux race runs passed all 54 new cases,
+including nested tests, with the following commands.
+
+```sh
+go test -race -count=1 -timeout=15m ./internal/applifecycle ./internal/database -run '^TestApplicationLifecycleRouteAnchor'
+go test -race -count=1 -timeout=15m ./internal/generatedingress -run '^TestGatewayCurrentLifecycleRouteAnchor'
+```
+
+The tests exercise migration of a schema 041 operation with byte-identical
+replay, direct SQL inserts with matching hashes, generation boundaries,
+both selected origins, neighbor changes, target drift and late fence refusal.
+The first locked test run stalled in a fixture with an uninitialized manager
+mutex. The corrected fixture uses the existing manager initialization helper.
+The tests use isolated databases and protected state. They do not establish
+Docker traffic withdrawal or restoration. Keep the reader disconnected on
+rollback and preserve both migrations and operation history. Older binaries
+cannot consume new V2 evidence.
 
 ### Ordinary deployment binding storage
 

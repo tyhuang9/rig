@@ -10,6 +10,8 @@ import (
 	"io"
 	"sort"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const canonicalPayloadLimit = 64 << 10
@@ -64,15 +66,49 @@ type RetainedComponent struct {
 	Limits                RetainedLimits `json:"limits"`
 }
 
-// AppRouteAnchorV1 is a dependency-free digest anchor. Gateway adapters own
-// the target record and mutable before/effective route revisions.
-type AppRouteAnchorV1 struct {
+const RouteAnchorVersionV2 = 2
+
+// AppRouteAnchor identifies a target record within an immutable gateway origin.
+// The original six unversioned fields retain their order for historical pins.
+// An upgrade carries a protected journal, a rebind carries a terminal receipt.
+type AppRouteAnchor struct {
 	SelectedLineageKind           string `json:"selectedLineageKind"`
 	SelectedLineageGeneration     int64  `json:"selectedLineageGeneration"`
 	SelectedLineageOperationID    string `json:"selectedLineageOperationId"`
-	SelectedLineageTerminalDigest string `json:"selectedLineageTerminalDigest"`
+	SelectedLineageTerminalDigest string `json:"selectedLineageTerminalDigest,omitempty"`
 	ProtectedFormatVersion        int    `json:"protectedFormatVersion"`
 	TargetRecordDigest            string `json:"targetRecordDigest"`
+	Version                       int    `json:"version,omitempty"`
+	SelectedLineageJournalDigest  string `json:"selectedLineageJournalDigest,omitempty"`
+	OriginDigest                  string `json:"originDigest,omitempty"`
+}
+
+// AppRouteAnchorV1 retains the original spelling for legacy callers.
+type AppRouteAnchorV1 = AppRouteAnchor
+
+func (a AppRouteAnchor) valid() bool {
+	if !validDigest(a.TargetRecordDigest) {
+		return false
+	}
+	switch a.Version {
+	case 0: // Unversioned historical record. Never infer a journal from a receipt.
+		return a.OriginDigest == "" && a.SelectedLineageJournalDigest == "" &&
+			(a.SelectedLineageKind == "gateway_upgrade" || a.SelectedLineageKind == "gateway_rebind") &&
+			a.SelectedLineageGeneration > 0 && bounded(a.SelectedLineageOperationID, 256) &&
+			validDigest(a.SelectedLineageTerminalDigest) && a.ProtectedFormatVersion > 0
+	case RouteAnchorVersionV2:
+		id, err := uuid.Parse(a.SelectedLineageOperationID)
+		if err != nil || id.String() != a.SelectedLineageOperationID || a.ProtectedFormatVersion != 2 || !validDigest(a.OriginDigest) {
+			return false
+		}
+		switch a.SelectedLineageKind {
+		case "gateway_upgrade":
+			return a.SelectedLineageGeneration >= 0 && validDigest(a.SelectedLineageJournalDigest) && a.SelectedLineageTerminalDigest == ""
+		case "gateway_rebind":
+			return a.SelectedLineageGeneration > 0 && validDigest(a.SelectedLineageTerminalDigest) && a.SelectedLineageJournalDigest == ""
+		}
+	}
+	return false
 }
 
 type GeneratedLifecyclePinsV1 struct {
@@ -85,7 +121,7 @@ type GeneratedLifecyclePinsV1 struct {
 	Configuration       ConfigurationRef    `json:"configuration"`
 	BaselineDisposition BaselineDisposition `json:"baselineDisposition"`
 	Components          []RetainedComponent `json:"components"`
-	Route               AppRouteAnchorV1    `json:"route"`
+	Route               AppRouteAnchor      `json:"route"`
 }
 
 type LifecycleRequest struct {
@@ -233,10 +269,7 @@ func canonicalPins(value GeneratedLifecyclePinsV1) ([]byte, string, error) {
 			return nil, "", ErrInvalidPins
 		}
 	}
-	if (value.Route.SelectedLineageKind != "gateway_upgrade" && value.Route.SelectedLineageKind != "gateway_rebind") ||
-		value.Route.SelectedLineageGeneration < 1 || !bounded(value.Route.SelectedLineageOperationID, 256) ||
-		!validDigest(value.Route.SelectedLineageTerminalDigest) || value.Route.ProtectedFormatVersion < 1 ||
-		!validDigest(value.Route.TargetRecordDigest) {
+	if !value.Route.valid() {
 		return nil, "", ErrInvalidPins
 	}
 	return canonicalJSON(value)
