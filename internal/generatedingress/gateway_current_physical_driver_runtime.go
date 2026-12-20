@@ -523,6 +523,19 @@ func (d managerGatewayCurrentPhysicalRuntime) stop(ctx context.Context,
 func (d managerGatewayCurrentPhysicalRuntime) read(ctx context.Context,
 	target gatewayCurrentPhysicalTarget,
 ) (gatewayCurrentPhysicalInventory, error) {
+	routes := gatewayCurrentPhysicalRoutes(target.State)
+	owners, valid := gatewayRouteNetworkOwners(routes)
+	if !valid {
+		return gatewayCurrentPhysicalInventory{}, gatewayCurrentPhysicalDriverError(ctx)
+	}
+	return d.readRouteInventory(ctx, target, owners, routes)
+}
+
+// A dormant app still owns its network. Only endpoints in the serving
+// projection must be running, healthy and uniquely addressable.
+func (d managerGatewayCurrentPhysicalRuntime) readRouteInventory(ctx context.Context,
+	target gatewayCurrentPhysicalTarget, owners map[string]string, serving map[string]routeRecord,
+) (gatewayCurrentPhysicalInventory, error) {
 	invalid := func(value *gatewayCurrentPhysicalInventory, err error,
 		checkpoint gatewayCurrentAttestationCheckpoint,
 	) (gatewayCurrentPhysicalInventory, error) {
@@ -538,13 +551,12 @@ func (d managerGatewayCurrentPhysicalRuntime) read(ctx context.Context,
 	if !d.validIngressMembership(target, value.Ingress, value.Final) {
 		return invalid(&value, nil, gatewayCurrentAttestationCheckpointRuntimeIngressMembership)
 	}
-	value.ApplicationNetworks, err = d.applicationNetworkBindings(ctx, target.State, value.Final, true)
+	value.ApplicationNetworks, err = d.ownedNetworkBindings(ctx, owners, value.Final, true)
 	if err != nil || !d.validFinalNetworks(target, value.Final, value.FinalRuntime, value.IngressID,
 		value.ApplicationNetworks) {
 		return invalid(&value, err, gatewayCurrentAttestationCheckpointRuntimeApplicationNetworks)
 	}
-	routes := gatewayCurrentPhysicalRoutes(target.State)
-	value.EndpointDigest, err = d.manager.inspectGatewayRouteEndpointProof(ctx, routes)
+	value.EndpointDigest, err = d.manager.inspectGatewayRouteEndpointProof(ctx, serving)
 	if err != nil {
 		return invalid(&value, err, gatewayCurrentAttestationCheckpointRuntimeEndpointProof)
 	}
@@ -1133,6 +1145,12 @@ func (d managerGatewayCurrentPhysicalRuntime) applicationNetworkBindings(ctx con
 	if !ok {
 		return nil, errors.New("invalid generated ingress current application network owners")
 	}
+	return d.ownedNetworkBindings(ctx, owners, container, validateFinal)
+}
+
+func (d managerGatewayCurrentPhysicalRuntime) ownedNetworkBindings(ctx context.Context,
+	owners map[string]string, container caddyInspection, validateFinal bool,
+) ([]gatewayRebindHandoverApplicationNetwork, error) {
 	names := make([]string, 0, len(owners))
 	for name := range owners {
 		names = append(names, name)

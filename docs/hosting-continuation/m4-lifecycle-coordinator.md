@@ -256,6 +256,57 @@ lease alive. Physical withdrawal, interrupted gateway writes, process recovery
 and restoration remain unverified. Keep public actions disabled and preserve
 pending intents for recovery.
 
+### Observing withdrawal on a rebind gateway
+
+The private observer checks a pending withdrawal against the exact protected
+V2 selection and running worker on both sides of the observation. It requires
+a rebind terminal and an approved host interface. It refuses a native upgrade,
+a missing effects scope, changed worker authority or a new rebind fence.
+It never installs a configuration, writes a route, records a receipt or
+authorizes a subsequent command.
+
+Two matching Docker inventories must surround the probes. Both the running
+configuration and the restart file must match the projected configuration.
+A stale restart file could otherwise restore the app on a gateway restart.
+The observer checks ownership of all retained networks. It requires healthy,
+uniquely owned endpoints and transport responses for serving apps. Dormant
+apps may already have stopped endpoints.
+
+For every LAN port it checks the gateway challenge from the host and the
+container, wrong-host fallback and absence of loopback publication. For
+each dormant app the local and assigned LAN listeners must return empty
+404s for the app challenge, `/`, `/api` and `/api/`. A failed request,
+incomplete body or ordinary error page cannot count as withdrawal. Serving
+neighbors need their own challenges and ordinary root responses on each
+enabled surface. The root check accepts 2xx through 4xx, including an
+application's own 404. A timeout or 5xx leaves the operation unresolved.
+
+**Local verification on 20 December 2026** used Go 1.26.7. All 189 selected
+pre-change cases passed on Windows and Linux. The first Windows baseline
+hit an eight-minute local package timeout and passed on rerun with more
+time. The projection fixture initially reused the gateway ID for a frontend.
+The corrected fixture uses distinct IDs and tests refusal of the collision.
+All 43 final observer cases at `f6c54ce` passed on Windows and under the
+Linux race detector, including subtests. To repeat on Linux run
+
+```sh
+go test -race -count=1 -timeout=10m ./internal/generatedingress -run '^TestGatewayCurrentLifecycleWithdrawal(HTTP|Observer|ObserverLocked)$'
+```
+
+An external test overlay exercised the listener checker with Caddy v2.11.4
+on ephemeral loopback ports and synthetic upstreams. The three separate
+configurations passed 66 HTTP checks. One isolated Caddy process using
+`--watch` then withdrew and restored the target twice. All 110 route checks
+passed and 170 concurrent neighbor requests returned the expected content
+with zero observed errors. The observer distinguished the serving, partially
+withdrawn and all-dormant configurations. Its container probes used remapped
+HTTP and the LAN port loopback exclusions were simulated.
+
+This exercise leaves the actual Docker network, production reload command,
+process recovery and second-device access unverified. No public action is
+enabled. Keep this observer disconnected on rollback and leave every
+pending intent and protected record intact.
+
 ### Ordinary deployment binding storage
 
 Each ordinary deployment needs an immutable binding to its accepted desired
