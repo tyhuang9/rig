@@ -322,6 +322,16 @@ func TestGatewayCurrentLifecycleWithdrawalObserverLocked(t *testing.T) {
 	if err := d.observeLocked(ctx, repo, claim, plan); err != nil {
 		t.Fatalf("stopped baseline failed observation: %v", err)
 	}
+	driver := gatewayWithdrawalDriver{d}
+	if err := driver.applyLocked(ctx, repo, claim, plan); err != nil || len(r.effects) != 0 {
+		t.Fatalf("stopped observation issued commands or failed: %v", err)
+	}
+	old := r.live
+	r.live = []byte("{}")
+	if driver.applyLocked(ctx, repo, claim, plan) == nil || len(r.effects) != 0 {
+		t.Fatal("observation-only drift was accepted or repaired")
+	}
+	r.live = old
 	original := d.hostProbe
 	d.hostProbe = func(ctx context.Context, addr string, port uint16, host, path string) gatewayV2HostProbeResult {
 		m.options.RebindFenceCheck = func(context.Context) error { return errGatewayWithdrawalPlan }

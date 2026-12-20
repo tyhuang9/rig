@@ -134,6 +134,10 @@ func TestGatewayCurrentLifecycleWithdrawalSQLiteRecovery(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(replayed, plan) || replayed.Intent.WriterAttempt != first.Attempt() {
 		t.Fatalf("second attempt failed to recover original proposal: %v", err)
 	}
+	driver := gatewayWithdrawalDriver{newGatewayWithdrawalObserver(m)}
+	if driver.applyLocked(ctx, repo, second, replayed) == nil {
+		t.Fatal("native upgrade accepted by rebind withdrawal driver")
+	}
 	after, _, err := m.readGatewayCurrentProtectedSelectionLocked(ctx)
 	if err != nil || after.V2 == nil || !reflect.DeepEqual(after.V2.State, state) || len(f.runner.commands) != commands {
 		t.Fatalf("protected baseline or container command count changed: %v", err)
