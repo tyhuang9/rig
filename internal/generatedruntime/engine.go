@@ -65,11 +65,13 @@ type EngineOptions struct {
 }
 
 type Engine struct {
-	runner     runtimeprocess.CommandRunner
-	candidates *generatedingress.GeneratedCandidateAuthority
-	options    EngineOptions
-	dockerEnv  []string
-	networkMu  sync.Mutex
+	runner       runtimeprocess.CommandRunner
+	candidates   *generatedingress.GeneratedCandidateAuthority
+	options      EngineOptions
+	dockerEnv    []string
+	networkMu    sync.Mutex
+	dispatchMu   sync.Mutex
+	pendingStart *retainedReservation
 
 	afterNetworkCommandPrepared func()
 }
