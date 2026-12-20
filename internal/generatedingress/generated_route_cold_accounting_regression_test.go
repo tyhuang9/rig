@@ -2117,12 +2117,14 @@ func TestGeneratedRouteActivationFinishClaimGateHelperDoesNotFinalizePending(t *
 			t.Fatal(err)
 		}
 		before := generatedRouteColdAccountingPendingCompletionBoundary(t, fixture)
-		if _, err := fixture.identity.database.Exec(`UPDATE jobs SET phase='cancelling',updated_at=? WHERE id=?`,
-			time.Now().UTC().Format(time.RFC3339Nano), claim.JobID()); err != nil {
-			t.Fatal(err)
-		}
+		cancelGeneratedRouteFinishClaim(t, fixture.identity.database, claim)
+		hook := &generatedRouteColdAccountingFinishLostReplyRunner{store: result.manager.store, beforePersist: true}
+		fixture.process.setRouteReadHook(hook.intercept)
 		err = result.routes.finishPendingRouteActivation(ctx, claim, fixture.migration.request.DeploymentID,
 			transition, activation)
+		if hook.fired {
+			t.Fatal("cancelled claim reached Manager finish attestation")
+		}
 		if !errors.Is(err, deploymentexecution.ErrAuthorityStale) &&
 			!errors.Is(err, deploymentexecution.ErrIdentityLost) {
 			t.Fatalf("shared activation finish gate error=%v", err)
@@ -2132,48 +2134,29 @@ func TestGeneratedRouteActivationFinishClaimGateHelperDoesNotFinalizePending(t *
 }
 
 func TestGeneratedRouteActivationFreshFinishClaimGateDoesNotFinalizePending(t *testing.T) {
-	if !generatedDomainRegistryIsolated(t) {
-		return
-	}
 	for _, test := range []struct {
-		name             string
-		positive         bool
-		mutateBeforeGate bool
+		name        string
+		positive    bool
+		cancelLater bool
 	}{
 		{name: "unmutated same fixture reaches finish and exact 042", positive: true},
-		{name: "durable cancellation before first finish gate", mutateBeforeGate: true},
+		{name: "fresh finish failure then durable cancellation refuses later retry", cancelLater: true},
 		{name: "crossed attempt after failed first finish before retry"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if !generatedDomainRegistryIsolated(t) {
+				return
+			}
 			generatedDomainConstructionCase(t, func(t *testing.T) {
 				fresh := generatedRouteColdAccountingFreshFinishFixture(t)
 				before := captureGeneratedRouteColdAccountingFreshFinishBoundary(t, fresh)
 				var mutationErr error
 				var mutationRows int64
-				gateCtx := &generatedRouteColdAccountingCommittedActivationContext{
-					Context: fresh.migration.guarded.context, database: fresh.observerDatabase,
-					receiptID: fresh.sealed.receiptID, appID: fresh.migration.guarded.appID,
-					deploymentID: fresh.migration.request.DeploymentID,
-					jobID:        fresh.migration.claim.JobID(), attempt: fresh.migration.claim.Attempt(),
-				}
-				if test.mutateBeforeGate {
-					gateCtx.mutate = func() error {
-						result, err := fresh.observerDatabase.ExecContext(fresh.migration.guarded.context,
-							`UPDATE jobs SET phase='cancelling',updated_at=? WHERE id=? AND attempt=?`,
-							time.Now().UTC().Format(time.RFC3339Nano), fresh.migration.claim.JobID(),
-							fresh.migration.claim.Attempt())
-						if err != nil {
-							return err
-						}
-						mutationRows, err = result.RowsAffected()
-						return err
-					}
-				}
+				ctx := fresh.migration.guarded.context
 				if test.positive {
-					_, retirement, err := fresh.sealed.ActivateWithPredecessorRetirement(gateCtx)
-					if err != nil || retirement == nil || !gateCtx.ready() {
-						t.Fatalf("unmutated fresh finish control retirement=%#v ready=%t error=%v contextError=%v",
-							retirement, gateCtx.ready(), err, gateCtx.mutationError())
+					_, retirement, err := fresh.sealed.ActivateWithPredecessorRetirement(ctx)
+					if err != nil || retirement == nil {
+						t.Fatalf("unmutated fresh finish control retirement=%#v error=%v", retirement, err)
 					}
 					defer retirement.Leave()
 					if err := retirement.current(); err != nil {
@@ -2185,6 +2168,8 @@ func TestGeneratedRouteActivationFreshFinishClaimGateDoesNotFinalizePending(t *t
 					head, headErr := fresh.result.routes.runtime.Active(context.Background(),
 						fresh.migration.guarded.appID)
 					if stateErr != nil || state.Pending != nil || receipt.ReceiptID != fresh.sealed.receiptID ||
+						receipt.WriterJobID != fresh.migration.claim.JobID() || receipt.WriterWorkerAttempt != fresh.migration.claim.Attempt() ||
+						receipt.AppID != fresh.sealed.request.AppID || receipt.SuccessorDeploymentID != fresh.migration.request.DeploymentID ||
 						headErr != nil || head.ActivationReceiptID != fresh.sealed.receiptID ||
 						head.DeploymentID != fresh.migration.request.DeploymentID {
 						t.Fatalf("unmutated fresh finish boundary state=%#v stateError=%v receipt=%#v head=%#v headError=%v",
@@ -2194,9 +2179,9 @@ func TestGeneratedRouteActivationFreshFinishClaimGateDoesNotFinalizePending(t *t
 				}
 				wrapper := &generatedRouteColdAccountingFinishLostReplyRunner{
 					store: fresh.result.manager.store, beforePersist: true,
-					ready: gateCtx.ready,
+					failEveryFinish: test.cancelLater,
 				}
-				if !test.mutateBeforeGate {
+				if !test.cancelLater {
 					wrapper.mutate = func() {
 						result, err := fresh.fixture.identity.database.Exec(
 							`UPDATE jobs SET attempt=attempt+1,updated_at=? WHERE id=? AND attempt=?`,
@@ -2210,27 +2195,23 @@ func TestGeneratedRouteActivationFreshFinishClaimGateDoesNotFinalizePending(t *t
 					}
 				}
 				fresh.fixture.process.setRouteReadHook(wrapper.intercept)
-				_, retirement, err := fresh.sealed.ActivateWithPredecessorRetirement(gateCtx)
+				_, retirement, err := fresh.sealed.ActivateWithPredecessorRetirement(ctx)
 				if retirement != nil {
 					retirement.Leave()
 					t.Fatal("fresh claim refusal minted predecessor retirement authority")
 				}
-				if mutationErr != nil || gateCtx.mutationError() != nil || mutationRows != 1 {
-					t.Fatalf("fresh finish claim mutation rows=%d error=%v contextError=%v activateError=%v ready=%t wrapperFired=%t",
-						mutationRows, mutationErr, gateCtx.mutationError(), err, gateCtx.ready(), wrapper.fired)
+				fresh.fixture.process.setRouteReadHook(nil)
+				if !wrapper.fired {
+					t.Fatalf("fresh activation did not reach Manager finish attestation: %v", err)
 				}
-				if !gateCtx.ready() {
-					t.Fatal("fresh finish claim seam never observed the exact committed 042")
-				}
-				if test.mutateBeforeGate && wrapper.fired {
-					t.Fatal("fresh first finish gate reached Manager after durable cancellation")
-				}
-				if test.mutateBeforeGate && gateCtx.Context.Err() != nil {
-					t.Fatalf("fresh first finish gate refusal used a cancelled caller context: %v",
-						gateCtx.Context.Err())
-				}
-				if !test.mutateBeforeGate && !wrapper.fired {
-					t.Fatal("fresh retry control did not reach the first Manager finish attestation")
+				if test.cancelLater {
+					if err == nil || wrapper.failures != 2 {
+						t.Fatalf("expected both pre-persist finish attempts to fail: attempts=%d error=%v", wrapper.failures, err)
+					}
+					generatedRouteColdAccountingAssertFreshFinishBoundary(t, fresh, before)
+					err = retryGeneratedRouteFinishAfterCancellation(t, fresh)
+				} else if mutationErr != nil || mutationRows != 1 || wrapper.failures != 1 {
+					t.Fatalf("crossed attempt update rows=%d failures=%d error=%v", mutationRows, wrapper.failures, mutationErr)
 				}
 				if !errors.Is(err, deploymentexecution.ErrAuthorityStale) &&
 					!errors.Is(err, deploymentexecution.ErrIdentityLost) {
@@ -2242,13 +2223,68 @@ func TestGeneratedRouteActivationFreshFinishClaimGateDoesNotFinalizePending(t *t
 	}
 }
 
+func cancelGeneratedRouteFinishClaim(t *testing.T, db *sql.DB, claim deploymentexecution.Claim) {
+	t.Helper()
+	result, err := db.Exec(`UPDATE jobs SET phase='cancelling',updated_at=?
+		WHERE id=? AND attempt=? AND status='running' AND phase<>'cancelling'`,
+		time.Now().UTC().Format(time.RFC3339Nano), claim.JobID(), claim.Attempt())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+		t.Fatalf("cancel exact running worker: rows=%d error=%v", rows, err)
+	}
+}
+
+// Both built-in finish attempts have returned, releasing the gateway lock.
+// Commit cancellation before a separate retry so no SQL snapshot can predate it.
+func retryGeneratedRouteFinishAfterCancellation(t *testing.T, fresh generatedRouteColdAccountingFreshFinishCase) error {
+	t.Helper()
+	ctx, claim := fresh.migration.guarded.context, fresh.migration.claim
+	db := fresh.fixture.identity.database
+	receipt := generatedRouteColdAccountingReadActivation(t, fresh.result.routes.runtime, db, fresh.sealed.receiptID)
+	state, err := fresh.result.manager.store.loadRequired()
+	if err != nil || state.Pending == nil {
+		t.Fatalf("missing exact pending route for finish retry: %v", err)
+	}
+	before, effective := cloneRouteState(state), cloneRouteState(state)
+	before.Pending, effective.Pending = nil, nil
+	effective.Active[state.Pending.AppID] = state.Pending.Proposed
+	transition := &generatedRouteActivationGatewayTransition{
+		kind: generatedDomainGatewayNativeV1, request: fresh.sealed.request,
+		legacy: &generatedRouteActivationLegacyTransition{before: before, pending: state, effective: effective},
+	}
+	finish := func() error {
+		return fresh.result.routes.finishPendingRouteActivation(ctx, claim, fresh.migration.request.DeploymentID, transition, receipt)
+	}
+	// Prove these exact inputs reach the Manager while the claim is current.
+	control := &generatedRouteColdAccountingFinishLostReplyRunner{store: fresh.result.manager.store, beforePersist: true}
+	fresh.fixture.process.setRouteReadHook(control.intercept)
+	if err := finish(); err == nil || !control.fired {
+		t.Fatalf("current claim did not reach the injected finish failure: %v", err)
+	}
+	fresh.fixture.process.setRouteReadHook(nil)
+	cancelGeneratedRouteFinishClaim(t, db, claim)
+	hook := &generatedRouteColdAccountingFinishLostReplyRunner{store: fresh.result.manager.store, beforePersist: true}
+	fresh.fixture.process.setRouteReadHook(hook.intercept)
+	err = finish()
+	fresh.fixture.process.setRouteReadHook(nil)
+	if hook.fired || ctx.Err() != nil {
+		t.Fatalf("cancelled worker reached Manager or used caller cancellation: fired=%t context=%v", hook.fired, ctx.Err())
+	}
+	var phase string
+	if readErr := db.QueryRow(`SELECT phase FROM jobs WHERE id=? AND attempt=?`, claim.JobID(), claim.Attempt()).Scan(&phase); readErr != nil || phase != "cancelling" {
+		t.Fatalf("finish retry changed the cancelled claim: phase=%q error=%v", phase, readErr)
+	}
+	return err
+}
+
 type generatedRouteColdAccountingFreshFinishCase struct {
-	fixture          generatedRouteColdAccountingFixture
-	result           *generatedDomainConstruction
-	sealed           *GeneratedRouteExecution
-	migration        *generatedMigrationFixture
-	candidate        CandidateIdentity
-	observerDatabase *sql.DB
+	fixture   generatedRouteColdAccountingFixture
+	result    *generatedDomainConstruction
+	sealed    *GeneratedRouteExecution
+	migration *generatedMigrationFixture
+	candidate CandidateIdentity
 
 	predecessorDeploymentID string
 	predecessorReceiptID    string
@@ -2320,24 +2356,16 @@ func generatedRouteColdAccountingFreshFinishFixture(t *testing.T) generatedRoute
 		appID: fixture.migration.guarded.appID, endpoint: generatedRouteEndpoint(candidate),
 		slot: generatedidentity.Slot(candidate.Slot),
 	}
-	observerDatabase, err := sql.Open("sqlite", filepath.Join(fixture.identity.dataRoot, "control.db"))
-	if err != nil {
-		t.Fatalf("open fresh finish auxiliary observer database: %v", err)
-	}
-	observerDatabase.SetMaxOpenConns(1)
-	if _, err := observerDatabase.Exec(`PRAGMA busy_timeout = 5000`); err != nil {
-		_ = observerDatabase.Close()
-		t.Fatalf("configure fresh finish auxiliary observer database: %v", err)
-	}
-	t.Cleanup(func() { _ = observerDatabase.Close() })
 	return generatedRouteColdAccountingFreshFinishCase{fixture: fixture, result: result, sealed: sealed,
-		migration: migration, candidate: candidate, observerDatabase: observerDatabase,
+		migration: migration, candidate: candidate,
 		predecessorDeploymentID: predecessorDeploymentID,
 		predecessorReceiptID:    predecessorReceiptID, predecessorContainerID: predecessorContainerID,
 		historicalDeploymentID: fixture.lifecycleDeploymentID, historicalReceiptID: fixture.predecessorReceipt}
 }
 
 type generatedRouteColdAccountingFreshFinishBoundary struct {
+	creatorJobID    string
+	creatorAttempt  int
 	restartInstalls int
 	proposedReloads int
 	stop, remove    int
@@ -2402,7 +2430,15 @@ func captureGeneratedRouteColdAccountingFreshFinishBoundary(t *testing.T,
 	if len(liveConfig) == 0 || len(restartConfig) == 0 || !bytes.Equal(liveConfig, restartConfig) {
 		t.Fatal("fresh finish boundary lacks an exact pre-042 live/restart baseline")
 	}
+	var creatorJobID string
+	var creatorAttempt int
+	if err := fixture.identity.database.QueryRow(`SELECT creator_job_id,creator_worker_attempt FROM generated_candidate_intents
+		WHERE id=? AND deployment_id=? AND component_name=?`, fresh.candidate.ReceiptID, fresh.candidate.DeploymentID,
+		fresh.candidate.ComponentName).Scan(&creatorJobID, &creatorAttempt); err != nil {
+		t.Fatalf("read original candidate creator: %v", err)
+	}
 	return generatedRouteColdAccountingFreshFinishBoundary{
+		creatorJobID: creatorJobID, creatorAttempt: creatorAttempt,
 		restartInstalls: fixture.routes.restartInstalls,
 		proposedReloads: generatedRouteColdAccountingProposedReloadCount(fixture.routes.commands),
 		stop:            fixture.predecessor.count(candidateOwnerStop),
@@ -2505,6 +2541,13 @@ func generatedRouteColdAccountingAssertFreshFinishBoundary(t *testing.T,
 	t.Helper()
 	receipt := generatedRouteColdAccountingReadActivation(t, fresh.result.routes.runtime,
 		fresh.fixture.identity.database, fresh.sealed.receiptID)
+	if receipt.CreatorJobID != before.creatorJobID || receipt.CreatorWorkerAttempt != before.creatorAttempt ||
+		receipt.WriterJobID != fresh.migration.claim.JobID() || receipt.WriterWorkerAttempt != fresh.migration.claim.Attempt() ||
+		receipt.SuccessorSlot != fresh.candidate.Slot || receipt.SuccessorReleaseID != fresh.candidate.ReleaseID ||
+		receipt.SuccessorDeploymentID != fresh.candidate.DeploymentID || receipt.AppID != fresh.sealed.request.AppID ||
+		receipt.SuccessorGeneration != fresh.sealed.expectedHead.Generation+1 {
+		t.Fatal("fresh finish changed activation provenance or successor identity")
+	}
 	fresh.fixture.migration = fresh.migration
 	fresh.fixture.firstReceipt = receipt
 	fresh.fixture.componentReceipt = fresh.candidate.ReceiptID
@@ -2522,7 +2565,7 @@ func generatedRouteColdAccountingAssertFreshFinishBoundary(t *testing.T,
 		after.state.Pending.Previous == nil || !sameRoute(*after.state.Pending.Previous, fresh.sealed.previous) ||
 		len(after.state.Active) != 1 || !activeFound || !sameRoute(protectedPrevious, fresh.sealed.previous) ||
 		!sameRoute(after.state.Pending.Proposed, proposed) || after.activation.receiptID != fresh.sealed.receiptID ||
-		after.prefix != ([4]int{}) {
+		after.activation.head.Generation != receipt.SuccessorGeneration || after.prefix != ([4]int{}) {
 		t.Fatalf("fresh finish refusal Pending/042 boundary state=%#v activation=%#v prefix=%v",
 			after.state, after.activation, after.prefix)
 	}
@@ -2557,90 +2600,6 @@ func generatedRouteColdAccountingReadActivation(t *testing.T, runtime *generated
 		t.Fatal(err)
 	}
 	return receipt
-}
-
-// generatedRouteColdAccountingCommittedActivationContext observes the exact
-// committed 042 through a distinct test-only database handle. Context methods
-// may be evaluated while database/sql holds the production DB mutex, so this
-// observer must never reenter the provenance-bearing DB object.
-type generatedRouteColdAccountingCommittedActivationContext struct {
-	context.Context
-	database                       *sql.DB
-	receiptID, appID, deploymentID string
-	jobID                          string
-	attempt                        int
-	mutate                         func() error
-	mu                             sync.Mutex
-	checking, committed            bool
-	err                            error
-}
-
-func (c *generatedRouteColdAccountingCommittedActivationContext) observe() {
-	if c == nil || c.Context == nil || c.database == nil {
-		return
-	}
-	c.mu.Lock()
-	if c.committed || c.checking {
-		c.mu.Unlock()
-		return
-	}
-	c.checking = true
-	c.mu.Unlock()
-	var count int
-	err := c.database.QueryRowContext(c.Context, `SELECT COUNT(*) FROM generated_route_activations
-		WHERE id=? AND app_id=? AND successor_deployment_id=? AND writer_job_id=? AND writer_worker_attempt=?`,
-		c.receiptID, c.appID, c.deploymentID, c.jobID, c.attempt).Scan(&count)
-	committed := err == nil && count == 1
-	if committed && c.mutate != nil {
-		err = c.mutate()
-	}
-	c.mu.Lock()
-	c.checking = false
-	if committed {
-		c.committed = true
-		c.err = err
-	} else if err != nil {
-		c.err = err
-	}
-	c.mu.Unlock()
-}
-
-func (c *generatedRouteColdAccountingCommittedActivationContext) Deadline() (time.Time, bool) {
-	c.observe()
-	return c.Context.Deadline()
-}
-
-func (c *generatedRouteColdAccountingCommittedActivationContext) Done() <-chan struct{} {
-	c.observe()
-	return c.Context.Done()
-}
-
-func (c *generatedRouteColdAccountingCommittedActivationContext) Err() error {
-	c.observe()
-	return c.Context.Err()
-}
-
-func (c *generatedRouteColdAccountingCommittedActivationContext) Value(key any) any {
-	c.observe()
-	return c.Context.Value(key)
-}
-
-func (c *generatedRouteColdAccountingCommittedActivationContext) ready() bool {
-	if c == nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.committed && c.err == nil
-}
-
-func (c *generatedRouteColdAccountingCommittedActivationContext) mutationError() error {
-	if c == nil {
-		return errors.New("missing committed activation context")
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.err
 }
 
 type generatedRouteColdAccountingPendingCompletionSnapshot struct {
@@ -5178,12 +5137,13 @@ type generatedRouteColdAccountingRouteReadRunner struct {
 }
 
 type generatedRouteColdAccountingFinishLostReplyRunner struct {
-	store         *stateStore
-	mutate        func()
-	ready         func() bool
-	fired         bool
-	commands      int
-	beforePersist bool
+	store           *stateStore
+	mutate          func()
+	failEveryFinish bool
+	failures        int
+	fired           bool
+	commands        int
+	beforePersist   bool
 }
 
 func (r *generatedRouteColdAccountingFinishLostReplyRunner) intercept(
@@ -5196,16 +5156,16 @@ func (r *generatedRouteColdAccountingFinishLostReplyRunner) intercept(
 	if err != nil {
 		return runtimeprocess.CommandResult{}, true, err
 	}
-	// A pre-persist failure is injected only from the first Manager finish
-	// attestation; recovered startup reads may observe the same protected
+	// Pre-persist failures are injected only during Manager finish attestation.
+	// Recovered startup reads may observe the same protected
 	// Pending state and must not be mistaken for a finish attempt. The
 	// post-persist case fails the first physical read after Pending is cleared,
 	// which models a genuine lost protected-write reply without replacing it.
 	finishFrame := !r.beforePersist || generatedRouteColdAccountingFinishAttestationFrame()
-	ready := r.ready == nil || r.ready()
-	if !r.fired && finishFrame && ready &&
+	if (!r.fired || r.failEveryFinish) && finishFrame &&
 		(r.beforePersist && state.Pending != nil || !r.beforePersist && state.Pending == nil) {
 		r.fired = true
+		r.failures++
 		if r.mutate != nil {
 			r.mutate()
 		}
