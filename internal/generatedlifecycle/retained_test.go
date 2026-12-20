@@ -59,11 +59,17 @@ func TestRetainedAdapterResumesPartialTwoComponentStartAndProvesHealth(t *testin
 
 	// Simulate a fresh coordinator invocation after A's receipt. The complete
 	// roster retains A as immutable history while only B remains commandable.
+	progress, err := fixture.repo.ReadWorkerProgress(fixture.ctx, fixture.claim)
+	if err != nil || progress.Complete || progress.Boundary != applifecycle.BoundaryStart ||
+		len(progress.Missing) != 0 || len(progress.Pending) != 1 ||
+		progress.Pending[0].Key.ComponentName != fixture.operation.Pins.Components[1].Name {
+		t.Fatalf("expected only the second retained start pending: %v", err)
+	}
 	resumed, err := fixture.adapter.PrepareStarts(fixture.ctx, fixture.claim)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second := fixture.operation.Pins.Components[1].Name
+	second := progress.Pending[0].Key.ComponentName
 	secondProof, err := fixture.adapter.Start(fixture.ctx, fixture.claim, resumed, second)
 	if err != nil || secondProof.Outcome != applifecycle.OutcomeContainerRunning {
 		t.Fatalf("resumed second start proof = %#v, %v", secondProof, err)

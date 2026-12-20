@@ -63,7 +63,7 @@ func (v *DeploymentBindingValidator) UnresolvedHistoryTx(ctx context.Context, tx
 	if applicationID == "" {
 		return false, deploymentbinding.ErrInvalidBinding
 	}
-	if err := v.validateHistoryIdentitiesTx(ctx, tx, applicationID); err != nil {
+	if err := v.visitHistoryTx(ctx, tx, applicationID, nil); err != nil {
 		return false, err
 	}
 	unresolved, err := anyUnresolvedOperationQuery(ctx, tx, applicationID)
@@ -73,7 +73,7 @@ func (v *DeploymentBindingValidator) UnresolvedHistoryTx(ctx context.Context, tx
 	return unresolved, nil
 }
 
-func (v *DeploymentBindingValidator) validateHistoryIdentitiesTx(ctx context.Context, tx *sql.Tx, applicationID string) error {
+func (v *DeploymentBindingValidator) visitHistoryTx(ctx context.Context, tx *sql.Tx, applicationID string, visit func(Operation) error) error {
 	var missingOperation int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM application_desired_lifecycle_transitions t
@@ -114,10 +114,16 @@ func (v *DeploymentBindingValidator) validateHistoryIdentitiesTx(ctx context.Con
 			return lifecycleBindingStorageError(ctx, rowsErr)
 		}
 		for _, identity := range batch {
-			if _, err := v.validateOperationRefTx(ctx, tx, deploymentbinding.OperationRef{
+			operation, err := v.validateOperationRefTx(ctx, tx, deploymentbinding.OperationRef{
 				ApplicationID: applicationID, OperationID: identity.jobID, DesiredRevision: identity.revision,
-			}); err != nil {
+			})
+			if err != nil {
 				return err
+			}
+			if visit != nil {
+				if err := visit(operation); err != nil {
+					return err
+				}
 			}
 		}
 		if len(batch) < 32 {
