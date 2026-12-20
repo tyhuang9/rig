@@ -142,10 +142,7 @@ func GeneratedDomainFileIdentity(ctx context.Context, database *sql.DB, dataRoot
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	key := weak.Make(database)
-	generatedDomainProvenances.Lock()
-	provenance := generatedDomainProvenances.values[key]
-	generatedDomainProvenances.Unlock()
+	provenance := lookupGeneratedDomainProvenance(database)
 	if provenance == nil || provenance.dataRoot != dataRoot {
 		runtime.KeepAlive(database)
 		return nil, errors.New("generated domain database provenance is unavailable")
@@ -156,6 +153,27 @@ func GeneratedDomainFileIdentity(ctx context.Context, database *sql.DB, dataRoot
 	}
 	runtime.KeepAlive(database)
 	return provenance.databaseFile, nil
+}
+
+// GeneratedDomainEffectsDirectory binds a scope check to the working directory
+// of this exact live controller. Call before opening a transaction because
+// validation uses the controller's single database connection.
+func GeneratedDomainEffectsDirectory(ctx context.Context, database *sql.DB) (string, error) {
+	if ctx == nil || database == nil {
+		return "", errors.New("generated domain database provenance is unavailable")
+	}
+	provenance := lookupGeneratedDomainProvenance(database)
+	if err := provenance.validate(ctx, database); err != nil {
+		return "", err
+	}
+	return provenance.working, nil
+}
+
+func lookupGeneratedDomainProvenance(database *sql.DB) *generatedDomainProvenance {
+	key := weak.Make(database)
+	generatedDomainProvenances.Lock()
+	defer generatedDomainProvenances.Unlock()
+	return generatedDomainProvenances.values[key]
 }
 
 func captureGeneratedDomainDatabase(dataRoot string, lease *controllerowner.Lease) (*generatedDomainCapture, error) {
