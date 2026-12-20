@@ -40,6 +40,7 @@ done
 parent="${RIG_REPOSITORY_RACE_FAKE_PARENT:-}"
 if [[ -z "$parent" ]]; then
   case "$run_pattern" in
+    '^TestGenerated') parent=TestGeneratedCandidateIntentRejectsDuplicateAndInvalidProvenance ;;
     '^TestRunner('*) parent=TestRunnerCancellationAndProgressHaveOneTerminalOutcome ;;
     '^Test(Admitted|ScopedAdmission)') parent=TestAdmittedFuture ;;
     '^Test(CoordinatorJobRunsOwnerScopedGitHubComposeMaterialization|BlockingCompose|LegacyLocalSourceDraft|Compose)') parent=TestComposeFuture ;;
@@ -116,20 +117,21 @@ run() {
 
 system_tee="$(command -v tee)"
 
-for suite in repository-remainder hostd appaccess appconfig database generatedrecovery jobs-atomic jobs-admission jobs-compose jobs-remainder deploymentexecution-heavy deploymentexecution-remainder generatedruntime-heavy generatedruntime-remainder generatedruntimestate-heavy generatedruntimestate-remainder controller-lifecycle controller-remainder; do
+for suite in repository-remainder hostd appaccess appconfig database-generated database-remainder generatedrecovery jobs-atomic jobs-admission jobs-compose jobs-remainder deploymentexecution-heavy deploymentexecution-remainder generatedruntime-heavy generatedruntime-remainder generatedruntimestate-heavy generatedruntimestate-remainder controller-lifecycle controller-remainder; do
   run "$suite"
 done
 
-[[ $(wc -l < "$args") -eq 18 ]]
+[[ $(wc -l < "$args") -eq 19 ]]
 grep -Fx -- 'test -json -race -count=1 -timeout=40m github.com/hostd/hostd/internal/future' "$args" > /dev/null
 for package in \
   github.com/hostd/hostd/cmd/hostd \
   github.com/hostd/hostd/internal/appaccess \
   github.com/hostd/hostd/internal/appconfig \
-  github.com/hostd/hostd/internal/database \
   github.com/hostd/hostd/internal/generatedrecovery; do
   grep -Fx -- "test -json -race -count=1 -timeout=40m $package" "$args" > /dev/null
 done
+grep -Fx -- 'test -json -race -count=1 -timeout=40m -run ^TestGenerated github.com/hostd/hostd/internal/database' "$args" > /dev/null
+grep -Fx -- 'test -json -race -count=1 -timeout=40m -skip ^TestGenerated github.com/hostd/hostd/internal/database' "$args" > /dev/null
 grep -Fx -- 'test -json -race -count=1 -timeout=40m -run ^TestRunner(CancellationAndProgress|CompletionAndCancellation)HaveOneTerminalOutcome$ github.com/hostd/hostd/internal/jobs' "$args" > /dev/null
 grep -Fx -- 'test -json -race -count=1 -timeout=40m -run ^Test(Admitted|ScopedAdmission) github.com/hostd/hostd/internal/jobs' "$args" > /dev/null
 grep -Fx -- 'test -json -race -count=1 -timeout=40m -run ^Test(CoordinatorJobRunsOwnerScopedGitHubComposeMaterialization|BlockingCompose|LegacyLocalSourceDraft|Compose) github.com/hostd/hostd/internal/jobs' "$args" > /dev/null
@@ -147,11 +149,29 @@ if grep -F -- 'github.com/hostd/hostd/internal/generatedingress' "$args" > /dev/
   exit 1
 fi
 for package in \
+  github.com/hostd/hostd/internal/database \
   github.com/hostd/hostd/internal/deploymentexecution \
   github.com/hostd/hostd/internal/generatedruntime \
   github.com/hostd/hostd/internal/generatedruntimestate; do
   count=$(awk -v package="$package" '{ for (field = 1; field <= NF; field++) if ($field == package) count++ } END { print count + 0 }' "$args")
   [[ "$count" -eq 2 ]]
+done
+if run database; then
+  printf 'retired database suite succeeded\n' >&2
+  exit 1
+fi
+for parent in TestGeneratedFuture TestFutureGenerated ExampleGenerated FuzzGenerated; do
+  selected=database-remainder
+  excluded=database-generated
+  if [[ "$parent" == TestGeneratedFuture ]]; then
+    selected=database-generated
+    excluded=database-remainder
+  fi
+  RIG_REPOSITORY_RACE_FAKE_PARENT="$parent" run "$selected"
+  if RIG_REPOSITORY_RACE_FAKE_PARENT="$parent" run "$excluded"; then
+    printf 'database parent %s also passed in %s\n' "$parent" "$excluded" >&2
+    exit 1
+  fi
 done
 if run unknown; then
   printf 'unknown suite succeeded\n' >&2

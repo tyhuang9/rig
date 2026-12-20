@@ -194,7 +194,8 @@ jobs:
           - hostd
           - appaccess
           - appconfig
-          - database
+          - database-generated
+          - database-remainder
           - generatedrecovery
           - deploymentexecution-heavy
           - deploymentexecution-remainder
