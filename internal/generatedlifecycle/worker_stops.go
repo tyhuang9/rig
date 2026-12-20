@@ -8,29 +8,26 @@ import (
 	"github.com/hostd/hostd/internal/generatedruntime"
 )
 
-// ReconcileStopped records only stable, already stopped components after an
-// interrupted stop. It never issues a command. A running command target stays
+// stoppedProofs only inspects targets. A running command target stays
 // pending. A running observation-only or receipted target blocks the roster.
-func (r *Retained) ReconcileStopped(ctx context.Context, claim applifecycle.WorkerClaim) (int, error) {
-	if r == nil || r.repository == nil || r.runtime == nil || ctx == nil || claim.JobID() == "" || claim.Attempt() < 1 {
-		return 0, ErrRetainedAuthority
-	}
-	leave, err := r.enterControllerScope(ctx)
-	if err != nil {
-		return 0, retainedAuthorityError(err)
-	}
-	defer leave()
-	before, err := r.readComponentProgress(ctx, claim, applifecycle.BoundaryStop)
-	if err != nil {
-		return 0, err
-	}
+func (r *Retained) stoppedProofs(ctx context.Context, before applifecycle.WorkerProgress, recheck func() error) ([]applifecycle.EffectProofV1, error) {
 	first, err := r.observeStopRoster(ctx, before)
 	if err != nil {
-		return 0, err
+		return nil, err
+	}
+	// Bracket slow gateway probes with fresh physical observations.
+	// A roster with no receipts to write is checked again at command time.
+	for _, current := range first {
+		if _, pending := stopIntent(before, current.Component); pending && current.State == generatedruntime.RetainedStopped {
+			if err := recheck(); err != nil {
+				return nil, err
+			}
+			break
+		}
 	}
 	last, err := r.observeStopRoster(ctx, before)
 	if err != nil || !slices.Equal(first, last) {
-		return 0, retainedAuthorityError(err)
+		return nil, retainedAuthorityError(err)
 	}
 	var proofs []applifecycle.EffectProofV1
 	for _, current := range last {
@@ -40,14 +37,11 @@ func (r *Retained) ReconcileStopped(ctx context.Context, claim applifecycle.Work
 		}
 		proof, err := retainedProof(before.Operation, intent, applifecycle.OutcomeContainerStopped, []generatedruntime.RetainedObservation{current})
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		proofs = append(proofs, proof)
 	}
-	if err := r.commitComponentReceipts(ctx, claim, before, proofs); err != nil {
-		return 0, err
-	}
-	return len(proofs), nil
+	return proofs, nil
 }
 
 func stopIntent(progress applifecycle.WorkerProgress, name string) (applifecycle.Intent, bool) {
@@ -96,6 +90,15 @@ func (r *Retained) checkStopTarget(ctx context.Context, claim applifecycle.Worke
 	observed, err := r.observeStopRoster(ctx, before)
 	if err != nil {
 		return err
+	}
+	// An already stopped pending sibling must be recovered first, even if
+	// it stopped during the gateway probe.
+	if state == generatedruntime.RetainedRunning {
+		for _, sibling := range observed {
+			if _, pending := stopIntent(before, sibling.Component); pending && sibling.State != generatedruntime.RetainedRunning {
+				return ErrRetainedAuthority
+			}
+		}
 	}
 	if !slices.ContainsFunc(observed, func(o generatedruntime.RetainedObservation) bool {
 		return o.Component == component && o.State == state

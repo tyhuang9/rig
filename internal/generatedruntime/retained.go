@@ -80,6 +80,12 @@ type retainedShare struct {
 
 func (*retainedReservation) retainedReservation() {}
 
+// OwnsRetainedDomain requires the exact candidate authority used to build
+// this engine. The domain separately verifies its manager and database.
+func (e *Engine) OwnsRetainedDomain(domain *generatedingress.GeneratedDomain) bool {
+	return e != nil && e.candidates != nil && domain != nil && domain.Candidates() == e.candidates
+}
+
 // ObserveRetained validates a complete retained roster without reserving or
 // mutating anything. It is the fresh physical census used before each
 // component start so uncertainty in one component blocks effects on another.

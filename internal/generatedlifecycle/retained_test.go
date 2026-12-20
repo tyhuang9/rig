@@ -295,6 +295,7 @@ func TestRetainedAdapterPostEffectRefusalsReturnNoProofOrSecondCommand(t *testin
 }
 
 type retainedAdapterFixture struct {
+	domain    *generatedingress.GeneratedDomain
 	db        *sql.DB
 	repo      *applifecycle.Repository
 	jobs      *jobs.Service
@@ -628,7 +629,7 @@ func newRetainedAdapterFixtureWithRoute(t *testing.T, componentCount int, action
 	// deployment has completed. Preserve its physical state and receipt labels.
 	runner.requests = nil
 	runner.inspectCounts = make(map[string]int)
-	return &retainedAdapterFixture{db: db, repo: repo, jobs: service, operation: accepted.Operation, claim: claim,
+	return &retainedAdapterFixture{domain: domain, db: db, repo: repo, jobs: service, operation: accepted.Operation, claim: claim,
 		adapter: adapter, runner: runner, ctx: ctx, release: releaseScope}
 }
 

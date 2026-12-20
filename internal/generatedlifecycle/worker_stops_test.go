@@ -10,6 +10,47 @@ import (
 	"github.com/hostd/hostd/internal/applifecycle"
 )
 
+// Unit fixtures isolate the retained adapter from the real gateway. Keep
+// single-component calls and simulated gateway admission test-only.
+func (r *Retained) Stop(ctx context.Context, claim applifecycle.WorkerClaim, component string, grace time.Duration) (applifecycle.EffectProofV1, error) {
+	if r == nil || r.repository == nil || r.runtime == nil || ctx == nil {
+		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
+	}
+	leave, err := r.enterControllerScope(ctx)
+	if err != nil {
+		return applifecycle.EffectProofV1{}, retainedAuthorityError(err)
+	}
+	defer leave()
+	before, err := r.readComponentProgress(ctx, claim, applifecycle.BoundaryStop)
+	if err != nil {
+		return applifecycle.EffectProofV1{}, err
+	}
+	return r.stop(ctx, claim, before, component, grace, func() error { return nil })
+}
+
+func (r *Retained) ReconcileStopped(ctx context.Context, claim applifecycle.WorkerClaim) (int, error) {
+	if r == nil || r.repository == nil || r.runtime == nil || ctx == nil || claim.JobID() == "" || claim.Attempt() < 1 {
+		return 0, ErrRetainedAuthority
+	}
+	leave, err := r.enterControllerScope(ctx)
+	if err != nil {
+		return 0, retainedAuthorityError(err)
+	}
+	defer leave()
+	before, err := r.readComponentProgress(ctx, claim, applifecycle.BoundaryStop)
+	if err != nil {
+		return 0, err
+	}
+	proofs, err := r.stoppedProofs(ctx, before, func() error { return nil })
+	if err != nil {
+		return 0, err
+	}
+	if err := r.commitComponentReceipts(ctx, claim, before, proofs); err != nil {
+		return 0, err
+	}
+	return len(proofs), nil
+}
+
 func requireStopHistory(t *testing.T, f *retainedAdapterFixture, intents, receipts, stops int) {
 	t.Helper()
 	var i, r int

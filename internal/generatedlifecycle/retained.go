@@ -1,6 +1,7 @@
 // Package generatedlifecycle composes durable application lifecycle authority
 // with the generated runtime's retained-container primitives. It reconciles
-// component receipts and creates no jobs, intents, routes or public actions.
+// component receipts and retains stop intents for admitted workers. It
+// creates no jobs, routes or public actions.
 package generatedlifecycle
 
 import (
@@ -161,21 +162,11 @@ func (r *Retained) ReleaseStarts(ctx context.Context, set *StartSet) error {
 	return r.runtime.ReleaseRetainedReservation(ctx, set.reservation)
 }
 
-// Stop issues or reconciles one exact retained stop. It never removes a
-// container or changes durable journal state.
-func (r *Retained) Stop(ctx context.Context, claim applifecycle.WorkerClaim, component string, grace time.Duration) (applifecycle.EffectProofV1, error) {
-	if r == nil || r.repository == nil || r.runtime == nil || ctx == nil {
-		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
-	}
-	leave, err := r.enterControllerScope(ctx)
-	if err != nil {
-		return applifecycle.EffectProofV1{}, retainedAuthorityError(err)
-	}
-	defer leave()
-	before, err := r.readComponentProgress(ctx, claim, applifecycle.BoundaryStop)
-	if err != nil {
-		return applifecycle.EffectProofV1{}, err
-	}
+// stop issues or reconciles one exact retained stop from the worker's
+// snapshot. It never removes a container or changes durable journal state.
+func (r *Retained) stop(ctx context.Context, claim applifecycle.WorkerClaim, before applifecycle.WorkerProgress,
+	component string, grace time.Duration, recheck func() error,
+) (applifecycle.EffectProofV1, error) {
 	intent, pending := stopIntent(before, component)
 	if !pending {
 		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
@@ -188,8 +179,11 @@ func (r *Retained) Stop(ctx context.Context, claim applifecycle.WorkerClaim, com
 	guard := func(guardContext context.Context) error {
 		// StopRetained only invokes the guard for a running target. Drift
 		// from an observation-only baseline must never authorize a command.
-		if intent.Request.Mode != applifecycle.EffectCommand {
+		if intent.Request.Mode != applifecycle.EffectCommand || recheck == nil {
 			return ErrRetainedAuthority
+		}
+		if err := recheck(); err != nil {
+			return err
 		}
 		return r.checkStopTarget(guardContext, claim, before, component, generatedruntime.RetainedRunning)
 	}
