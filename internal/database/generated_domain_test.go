@@ -32,6 +32,10 @@ func TestOpenForGeneratedDomainCreatesInitializedProvenDatabase(t *testing.T) {
 		t.Fatalf("generated-domain identity = %v, %v", identity, err)
 	}
 	assertGeneratedDomainDatabaseInitialization(t, database)
+	if working, err := GeneratedDomainEffectsDirectory(context.Background(), database); err != nil ||
+		working != filepath.Join(dataRoot, "runtime", "generated-builder", "controller-working") {
+		t.Fatalf("generated controller effects directory unavailable: %v", err)
+	}
 	var migrations int
 	if err := database.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil || migrations == 0 {
 		t.Fatalf("schema migrations = %d, %v", migrations, err)
@@ -106,6 +110,9 @@ func TestGeneratedDomainDatabaseProvenanceRefusesUnprovedOrChangedLifetime(t *te
 	if _, err := GeneratedDomainFileIdentity(context.Background(), generic, dataRoot); err == nil {
 		t.Fatal("generic database acquired generated-domain provenance")
 	}
+	if working, err := GeneratedDomainEffectsDirectory(context.Background(), generic); err == nil || working != "" {
+		t.Fatal("generic database acquired an effects directory")
+	}
 	if err := generic.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -141,6 +148,9 @@ func TestGeneratedDomainDatabaseProvenanceRequiresLiveOwnerLease(t *testing.T) {
 	}
 	if _, err := GeneratedDomainFileIdentity(context.Background(), database, dataRoot); err == nil {
 		t.Fatal("database provenance survived owner lease release")
+	}
+	if working, err := GeneratedDomainEffectsDirectory(context.Background(), database); err == nil || working != "" {
+		t.Fatal("effects directory survived owner lease release")
 	}
 }
 

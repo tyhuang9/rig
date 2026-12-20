@@ -33,9 +33,20 @@ func (r *Repository) ReadWorkerProgress(ctx context.Context, claim WorkerClaim) 
 	}
 	defer tx.Rollback()
 
+	progress, err := r.workerProgressTx(ctx, tx, claim)
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return WorkerProgress{}, err
+	}
+	return progress, nil
+}
+
+func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim WorkerClaim) (WorkerProgress, error) {
 	var appID string
 	var revision int64
-	err = tx.QueryRowContext(ctx, `SELECT o.app_id,o.desired_revision
+	err := tx.QueryRowContext(ctx, `SELECT o.app_id,o.desired_revision
 		FROM application_lifecycle_operations o
 		JOIN jobs j ON j.id=o.job_id
 		JOIN application_desired_lifecycle_heads h ON h.app_id=o.app_id AND h.revision_number=o.desired_revision
@@ -87,9 +98,6 @@ func (r *Repository) ReadWorkerProgress(ctx context.Context, claim WorkerClaim) 
 	}
 	if seen != revision || progress.Operation.JobID != claim.JobID() {
 		return WorkerProgress{}, ErrEffectNotAuthorized
-	}
-	if err := tx.Commit(); err != nil {
-		return WorkerProgress{}, err
 	}
 	return progress, nil
 }

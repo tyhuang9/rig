@@ -40,8 +40,8 @@ func TestRetainedAdapterResumesPartialTwoComponentStartAndProvesHealth(t *testin
 	fixture := newRetainedAdapterFixture(t, 2, applifecycle.Start, applifecycle.BaselineStopped)
 	fixture.setAll("exited")
 	writeAdapterEffect(t, fixture, applifecycle.BoundaryWithdraw, "", applifecycle.EffectObservationOnly, applifecycle.OutcomeRoutesAbsent)
-	for _, component := range fixture.operation.Pins.Components {
-		beginAdapterEffect(t, fixture, applifecycle.BoundaryStart, component.Name, applifecycle.EffectCommand)
+	if err := fixture.repo.RetainStartRoster(fixture.ctx, fixture.claim); err != nil {
+		t.Fatal(err)
 	}
 	set, err := fixture.adapter.PrepareStarts(fixture.ctx, fixture.claim)
 	if err != nil {
@@ -59,6 +59,9 @@ func TestRetainedAdapterResumesPartialTwoComponentStartAndProvesHealth(t *testin
 
 	// Simulate a fresh coordinator invocation after A's receipt. The complete
 	// roster retains A as immutable history while only B remains commandable.
+	if err := fixture.repo.RetainStartRoster(fixture.ctx, fixture.claim); err != nil {
+		t.Fatal(err)
+	}
 	progress, err := fixture.repo.ReadWorkerProgress(fixture.ctx, fixture.claim)
 	if err != nil || progress.Complete || progress.Boundary != applifecycle.BoundaryStart ||
 		len(progress.Missing) != 0 || len(progress.Pending) != 1 ||

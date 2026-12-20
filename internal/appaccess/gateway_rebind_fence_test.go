@@ -17,6 +17,11 @@ func TestGatewayRebindFenceUsesValidatedPreparedClaim(t *testing.T) {
 	if err := incomplete.repository.CheckGatewayRebindFence(context.Background()); !errors.Is(err, ErrInvalidStoredState) {
 		t.Fatalf("incomplete claim fence error = %v", err)
 	}
+	assertGatewayRebindFenceTx(t, fixture.repository, ErrGatewayRebindActive)
+	assertGatewayRebindFenceTx(t, incomplete.repository, ErrInvalidStoredState)
+	if err := CheckGatewayRebindFenceTx(context.Background(), nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("missing transaction error=%v", err)
+	}
 }
 
 func TestGatewayRebindFenceUsesVersionedRecoveryHistory(t *testing.T) {
@@ -112,6 +117,7 @@ func TestGatewayRebindFenceUsesVersionedRecoveryHistory(t *testing.T) {
 		if err := fixture.repository.CheckGatewayRebindFence(context.Background()); !errors.Is(err, ErrInvalidStoredState) {
 			t.Fatalf("corrupt terminal history fence error=%v", err)
 		}
+		assertGatewayRebindFenceTx(t, fixture.repository, ErrInvalidStoredState)
 	})
 }
 
@@ -176,6 +182,7 @@ func gatewayRebindV2TransferForFence(t *testing.T, fixture gatewayRebindFixture,
 
 func assertGatewayRebindFenceActive(t *testing.T, repository *Repository) {
 	t.Helper()
+	assertGatewayRebindFenceTx(t, repository, ErrGatewayRebindActive)
 	if err := repository.CheckGatewayRebindFence(context.Background()); !errors.Is(err, ErrGatewayRebindActive) {
 		t.Fatalf("active fence error=%v", err)
 	}
@@ -183,7 +190,20 @@ func assertGatewayRebindFenceActive(t *testing.T, repository *Repository) {
 
 func assertGatewayRebindFenceOpen(t *testing.T, repository *Repository) {
 	t.Helper()
+	assertGatewayRebindFenceTx(t, repository, nil)
 	if err := repository.CheckGatewayRebindFence(context.Background()); err != nil {
 		t.Fatalf("open fence error=%v", err)
+	}
+}
+
+func assertGatewayRebindFenceTx(t *testing.T, repository *Repository, want error) {
+	t.Helper()
+	tx, err := repository.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := CheckGatewayRebindFenceTx(context.Background(), tx); !errors.Is(err, want) {
+		t.Fatalf("transaction fence error=%v, want %v", err, want)
 	}
 }
