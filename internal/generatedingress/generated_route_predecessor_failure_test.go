@@ -544,17 +544,14 @@ type generatedRouteLifecycleEffectSpec struct {
 	outcome   applifecycle.Outcome
 }
 
-func establishGeneratedRoutePredecessorLifecycle(t *testing.T, owner *candidateOwnerFixture,
+func generatedRoutePredecessorLifecyclePins(t *testing.T, owner *candidateOwnerFixture,
 	head generatedruntimestate.ActiveHead,
-) {
+) applifecycle.GeneratedLifecyclePinsV1 {
 	t.Helper()
 	if owner == nil || owner.validation == nil || owner.validation.migration == nil {
-		t.Fatal("predecessor lifecycle requires an exact generated candidate owner")
+		t.Fatal("predecessor lifecycle pins require a generated candidate owner")
 	}
 	migration := owner.validation.migration
-	database := migration.repository.db
-	repository := applifecycle.New(database)
-	service := jobs.New(database)
 	configuration, err := migration.configuration.Get(context.Background(), migration.guarded.appID)
 	if err != nil {
 		t.Fatal(err)
@@ -574,7 +571,7 @@ func establishGeneratedRoutePredecessorLifecycle(t *testing.T, owner *candidateO
 		// Every physical identity field below remains receipt-derived.
 		technology = "node"
 	}
-	pins := applifecycle.GeneratedLifecyclePinsV1{
+	return applifecycle.GeneratedLifecyclePinsV1{
 		Version: 1, DeploymentID: head.DeploymentID, ReleaseID: policy.identity.ReleaseID,
 		Slot: head.Slot, ActiveGeneration: head.Generation,
 		PlanRevision: applifecycle.RevisionRef{ID: migration.request.DeploymentPlanRevisionID,
@@ -597,10 +594,25 @@ func establishGeneratedRoutePredecessorLifecycle(t *testing.T, owner *candidateO
 				LogDriver: "local", LogMaxSize: policy.limits.LogSize, LogMaxFiles: policy.limits.LogFiles,
 				HardeningPolicyVersion: "v1"},
 		}},
-		Route: applifecycle.AppRouteAnchorV1{SelectedLineageKind: "gateway_rebind",
-			SelectedLineageGeneration: 1, SelectedLineageOperationID: uuid.NewString(),
-			SelectedLineageTerminalDigest: strings.Repeat("f", 64), ProtectedFormatVersion: 2,
-			TargetRecordDigest: strings.Repeat("a", 64)},
+	}
+}
+
+func establishGeneratedRoutePredecessorLifecycle(t *testing.T, owner *candidateOwnerFixture,
+	head generatedruntimestate.ActiveHead,
+) {
+	t.Helper()
+	if owner == nil || owner.validation == nil || owner.validation.migration == nil {
+		t.Fatal("predecessor lifecycle requires an exact generated candidate owner")
+	}
+	migration := owner.validation.migration
+	database := migration.repository.db
+	repository := applifecycle.New(database)
+	service := jobs.New(database)
+	pins := generatedRoutePredecessorLifecyclePins(t, owner, head)
+	pins.Route = applifecycle.AppRouteAnchorV1{
+		SelectedLineageKind: "gateway_rebind", SelectedLineageGeneration: 1,
+		SelectedLineageOperationID: uuid.NewString(), SelectedLineageTerminalDigest: strings.Repeat("f", 64),
+		ProtectedFormatVersion: 2, TargetRecordDigest: strings.Repeat("a", 64),
 	}
 	accepted, err := repository.Accept(context.Background(), service, applifecycle.LifecycleRequest{
 		ApplicationID: migration.guarded.appID, ActorID: migration.guarded.actorID,
@@ -608,7 +620,7 @@ func establishGeneratedRoutePredecessorLifecycle(t *testing.T, owner *candidateO
 		ExpectedDesiredRevision: 0,
 	}, pins)
 	if err != nil {
-		t.Fatalf("accept predecessor lifecycle: %v pins=%#v physical=%#v configuration=%#v", err, pins, physical, configuration)
+		t.Fatalf("accept predecessor lifecycle: %v", err)
 	}
 	if !accepted.Created {
 		t.Fatal("predecessor lifecycle operation was not newly accepted")
