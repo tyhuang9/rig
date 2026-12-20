@@ -46,7 +46,8 @@ func (r *withdrawalExecutor) Run(ctx context.Context, req runtimeprocess.Command
 	return result, err
 }
 
-func TestGatewayCurrentLifecycleWithdrawalApply(t *testing.T) {
+func withdrawalGatewayFixture(t *testing.T) (gatewayCurrentStateFixture, context.Context, gatewayCurrentRouteStateV2, string, string) {
+	t.Helper()
 	f := newGatewayCurrentStateFixture(t)
 	m := f.manager
 	prepareGatewayCurrentPublicManagerTest(m)
@@ -70,6 +71,12 @@ func TestGatewayCurrentLifecycleWithdrawalApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	gatewayCurrentInstallV2TestState(t, f.dataRoot, state)
+	return f, ctx, state, neighbor, id
+}
+
+func TestGatewayCurrentLifecycleWithdrawalApply(t *testing.T) {
+	f, ctx, state, neighbor, id := withdrawalGatewayFixture(t)
+	m := f.manager
 	repo := &gatewayWithdrawalTestRepository{progress: gatewayWithdrawalProgress(t, state, id, applifecycle.Restart)}
 	claim, err := applifecycle.WorkerClaimFor(jobs.Job{ID: repo.progress.Operation.JobID, Attempt: 2, Status: string(jobs.Running)})
 	if err != nil {

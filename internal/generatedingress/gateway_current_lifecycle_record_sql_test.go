@@ -1,0 +1,178 @@
+//go:build linux || windows
+
+package generatedingress
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/hostd/hostd/internal/appaccess"
+	"github.com/hostd/hostd/internal/applifecycle"
+	"github.com/hostd/hostd/internal/controllerowner"
+	"github.com/hostd/hostd/internal/database"
+	"github.com/hostd/hostd/internal/jobs"
+	"github.com/hostd/hostd/internal/runtime/deploymenteffects"
+)
+
+type interruptedWithdrawalJournal struct {
+	*applifecycle.Repository
+	interrupted bool
+}
+
+func (j *interruptedWithdrawalJournal) CommitWithdrawal(ctx context.Context, claim applifecycle.WorkerClaim, observation applifecycle.WithdrawalObservation) error {
+	err := j.Repository.CommitWithdrawal(ctx, claim, observation)
+	j.interrupted = err != nil && strings.Contains(err.Error(), "interrupt receipt")
+	return err
+}
+
+// Keep only the simulated Docker engine alive across attempts. Reopen the
+// database and reacquire both owner and effects leases. A connection-local
+// trigger aborts the first receipt after the protected route has changed.
+func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
+	predecessor := newGatewayRebindPredecessorFixtureWithEndpointLANApproverAndCompletion(t, false, '3', uuid.NewString(), false, false)
+	predecessor.seeded.complete(t)
+	pins := generatedRoutePredecessorLifecyclePins(t, predecessor.seeded.owner, predecessor.seeded.head)
+	f, input, driver := newGatewayRebindCompositionFromPredecessor(t, predecessor)
+	result, err := f.manager.commitGatewayRebindWithDriver(context.Background(), f.repository, input, driver)
+	if err != nil || result.FinalPhase != appaccess.GatewayRebindCommitted || !result.FenceReleased {
+		t.Fatalf("commit rebind: %v", err)
+	}
+	if err := f.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := driver.runner
+	effects := len(r.effects)
+	appID := f.migration.guarded.appID
+	var jobID, path string
+	var frozen []byte
+	defer func() { clear(frozen) }()
+	for attempt := 1; attempt <= 2; attempt++ {
+		func() {
+			m := freshGatewayRebindRecoveryManager(f.manager)
+			ctx := context.Background()
+			lease, err := controllerowner.Acquire(ctx, m.options.WorkingDirectory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := lease.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			db, err := database.OpenForGeneratedDomain(ctx, m.options.DataRoot, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			repo, access, service := applifecycle.New(db), appaccess.New(db), jobs.New(db)
+			m.options.RebindCurrentStateRepository = access
+			m.options.RebindFenceCheck = access.CheckGatewayRebindFence
+			scope, release, err := deploymenteffects.AcquireScoped(ctx, m.options.WorkingDirectory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := release(); err != nil {
+					t.Error(err)
+				}
+			}()
+			ctx = deploymenteffects.WithScope(ctx, scope)
+			if attempt == 1 {
+				func() {
+					unlock, err := m.lockGateway(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() {
+						if err := unlock(); err != nil {
+							t.Error(err)
+						}
+					}()
+					selected, _, err := m.readGatewayCurrentProtectedSelectionLocked(ctx)
+					if err != nil || selected.Legacy == nil || selected.Legacy.Kind != gatewayCurrentSelectionRebind {
+						t.Fatalf("rebind selection: %v", err)
+					}
+					authority, err := readGatewayCurrentV2PromotionAuthority(ctx, gatewayCurrentV2SQLitePromotionRepository{access: access, lifecycle: repo}, *selected.Legacy)
+					if err != nil {
+						t.Fatal(err)
+					}
+					state, err := gatewayCurrentV2BaselineFor(*selected.Legacy, authority)
+					if err != nil {
+						t.Fatal(err)
+					}
+					gatewayCurrentInstallV2TestState(t, m.options.DataRoot, state)
+					store, err := newGatewayCurrentRouteStateV2StoreForOrigin(m.options.DataRoot, state.Lineage, gatewayCurrentRouteOriginForStateV2(state))
+					if err != nil {
+						t.Fatal(err)
+					}
+					path = store.path
+					pins.Route, err = m.readGatewayLifecycleRouteAnchorLocked(ctx, appID, pins)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}()
+				accepted, err := repo.Accept(ctx, service, applifecycle.LifecycleRequest{
+					ApplicationID: appID, ActorID: f.migration.guarded.actorID, Action: applifecycle.Restart, IdempotencyKey: "withdraw-rebind-resume",
+				}, pins)
+				if err != nil || !accepted.Created {
+					t.Fatalf("accept: %v", err)
+				}
+				jobID = accepted.Operation.JobID
+				if _, err := db.Exec(`CREATE TEMP TRIGGER interrupt_withdraw BEFORE INSERT ON application_lifecycle_effect_receipts
+					WHEN NEW.boundary='withdraw' BEGIN SELECT RAISE(ABORT, 'interrupt receipt'); END`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := db.Exec("UPDATE jobs SET status='running',phase='running',attempt=attempt+1 WHERE id=?", jobID); err != nil {
+				t.Fatal(err)
+			}
+			job, err := service.Get(jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claim, err := applifecycle.WorkerClaimFor(job)
+			if err != nil || claim.Attempt() != attempt {
+				t.Fatalf("worker attempt: %v", err)
+			}
+			d := gatewayWithdrawalDriver{newGatewayWithdrawalObserver(m)}
+			d.preflight = func(gatewayProfileBinding) error { return nil }
+			d.hostProbe, d.containerProbe, d.servingProbe = r.hostProbe, r.containerProbe, r.hostProbe
+			journal := &interruptedWithdrawalJournal{Repository: repo}
+			withdrawErr := d.withdraw(ctx, journal, claim)
+			progress, err := repo.ReadWorkerProgress(ctx, claim)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear(data)
+			if len(r.effects) != effects+5 {
+				t.Fatalf("attempt %d issued cumulative %d effects, boundary %s, withdrawal error %v", attempt, len(r.effects)-effects, progress.Boundary, withdrawErr)
+			}
+			if attempt == 1 {
+				if !journal.interrupted || withdrawErr == nil || progress.Boundary != applifecycle.BoundaryWithdraw || len(progress.Pending) != 1 {
+					t.Fatalf("receipt interruption=%t did not leave one intent", journal.interrupted)
+				}
+				frozen = bytes.Clone(data)
+			} else if withdrawErr != nil || progress.Boundary != applifecycle.BoundaryStop || len(progress.Missing) != 1 || !bytes.Equal(frozen, data) {
+				t.Fatalf("read-only recovery did not advance to stop: %v", withdrawErr)
+			}
+			var intents, receipts int
+			if err := db.QueryRow(`SELECT
+				(SELECT count(*) FROM application_lifecycle_effect_intents WHERE job_id=? AND writer_attempt=1),
+				(SELECT count(*) FROM application_lifecycle_effect_receipts WHERE job_id=? AND writer_attempt=2)`, jobID, jobID).Scan(&intents, &receipts); err != nil || intents != 1 || receipts != attempt-1 {
+				t.Fatalf("unexpected journal: %v", err)
+			}
+		}()
+	}
+}

@@ -250,18 +250,25 @@ func TestGatewayCurrentLifecycleWithdrawalSelectedUpgrade(t *testing.T) {
 		plan.Effective.Apps[id].Traffic != gatewayCurrentTrafficDormantV2 {
 		t.Fatalf("upgrade projection failed: %v", err)
 	}
+	replayed, err := f.manager.prepareGatewayWithdrawalLocked(ctx, repo, claim)
+	if err != nil || repo.retains != 1 || !reflect.DeepEqual(replayed, plan) {
+		t.Fatal("pending intent was rewritten")
+	}
+	repo.retains = 0
 	repo.afterRetain = func() { repo.progress.Complete = true }
-	if _, err := f.manager.prepareGatewayWithdrawalLocked(ctx, repo, claim); err == nil || repo.retains != 2 {
+	if _, err := f.manager.prepareGatewayWithdrawalLocked(ctx, repo, claim); err == nil || repo.retains != 1 {
 		t.Fatal("stale worker readback accepted")
 	}
+	repo.retains = 0
 	repo.progress.Complete = false
 	repo.afterRetain = func() { repo.blocked = true }
-	if _, err := f.manager.prepareGatewayWithdrawalLocked(ctx, repo, claim); err == nil || repo.retains != 3 {
+	if _, err := f.manager.prepareGatewayWithdrawalLocked(ctx, repo, claim); err == nil || repo.retains != 1 {
 		t.Fatal("new controller exclusion accepted")
 	}
+	repo.retains = 0
 	repo.blocked = false
 	repo.afterRetain = func() { snapshot.CurrentSource = nil }
-	if _, err := f.manager.prepareGatewayWithdrawalLocked(ctx, repo, claim); err == nil || repo.retains != 4 {
+	if _, err := f.manager.prepareGatewayWithdrawalLocked(ctx, repo, claim); err == nil || repo.retains != 1 {
 		t.Fatal("lost SQL authority accepted")
 	}
 	store, err := newGatewayCurrentRouteStateV2StoreForOrigin(f.dataRoot, state.Lineage, gatewayCurrentRouteOriginForStateV2(state))
