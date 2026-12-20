@@ -1,6 +1,6 @@
 // Package generatedlifecycle composes durable application lifecycle authority
-// with the generated runtime's retained-container primitives. It can reconcile
-// running start receipts, but creates no jobs, intents, routes or public actions.
+// with the generated runtime's retained-container primitives. It reconciles
+// component receipts and creates no jobs, intents, routes or public actions.
 package generatedlifecycle
 
 import (
@@ -164,14 +164,23 @@ func (r *Retained) ReleaseStarts(ctx context.Context, set *StartSet) error {
 // Stop issues or reconciles one exact retained stop. It never removes a
 // container or changes durable journal state.
 func (r *Retained) Stop(ctx context.Context, claim applifecycle.WorkerClaim, component string, grace time.Duration) (applifecycle.EffectProofV1, error) {
-	if r == nil || ctx == nil {
+	if r == nil || r.repository == nil || r.runtime == nil || ctx == nil {
 		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
 	}
-	expected, err := r.repository.PendingRuntimeBoundary(ctx, claim, applifecycle.BoundaryStop, component)
+	leave, err := r.enterControllerScope(ctx)
 	if err != nil {
 		return applifecycle.EffectProofV1{}, retainedAuthorityError(err)
 	}
-	targets, _, err := targetsForOperation(expected.Operation)
+	defer leave()
+	before, err := r.readComponentProgress(ctx, claim, applifecycle.BoundaryStop)
+	if err != nil {
+		return applifecycle.EffectProofV1{}, err
+	}
+	intent, pending := stopIntent(before, component)
+	if !pending {
+		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
+	}
+	targets, _, err := targetsForOperation(before.Operation)
 	target, exists := targets[component]
 	if err != nil || !exists {
 		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
@@ -179,24 +188,19 @@ func (r *Retained) Stop(ctx context.Context, claim applifecycle.WorkerClaim, com
 	guard := func(guardContext context.Context) error {
 		// StopRetained only invokes the guard for a running target. Drift
 		// from an observation-only baseline must never authorize a command.
-		if expected.Intent.Request.Mode != applifecycle.EffectCommand {
+		if intent.Request.Mode != applifecycle.EffectCommand {
 			return ErrRetainedAuthority
 		}
-		refreshed, guardErr := r.repository.PendingRuntimeBoundary(guardContext, claim, applifecycle.BoundaryStop, component)
-		if guardErr != nil || !applifecycle.SameRuntimePendingAuthority(expected, refreshed) {
-			return retainedAuthorityError(guardErr)
-		}
-		return nil
+		return r.checkStopTarget(guardContext, claim, before, component, generatedruntime.RetainedRunning)
 	}
 	observation, err := r.runtime.StopRetained(ctx, target, grace, guard)
 	if err != nil {
 		return applifecycle.EffectProofV1{}, err
 	}
-	refreshed, err := r.repository.PendingRuntimeBoundary(ctx, claim, applifecycle.BoundaryStop, component)
-	if err != nil || !applifecycle.SameRuntimePendingAuthority(expected, refreshed) || ctx.Err() != nil {
-		return applifecycle.EffectProofV1{}, retainedAuthorityError(errors.Join(err, ctx.Err()))
+	if err := r.checkStopTarget(ctx, claim, before, component, generatedruntime.RetainedStopped); err != nil {
+		return applifecycle.EffectProofV1{}, err
 	}
-	return retainedProof(expected.Operation, expected.Intent, applifecycle.OutcomeContainerStopped, []generatedruntime.RetainedObservation{observation})
+	return retainedProof(before.Operation, intent, applifecycle.OutcomeContainerStopped, []generatedruntime.RetainedObservation{observation})
 }
 
 // Healthy observes the exact whole retained roster and revalidates its single
