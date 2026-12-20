@@ -1592,8 +1592,8 @@ func liveHostdRebindEmergencyWithdrawalScenario(t *testing.T) {
 	t.Helper()
 	fixture := newLiveHostdGatewayRebindFixture(t)
 	operationID := liveHostdRebindCompleteHistorical(t, fixture)
-	containerID, _ := liveHostdRebindOperationContainer(t, fixture, operationID, "final")
 	child := liveHostdRebindStartChild(t, fixture, operationID, "", "emergency-withdrawal-failure")
+	containerID := child.manifest.EmergencyContainerID
 	marker := liveHostdRebindWaitBoundary(t, fixture, child)
 	if marker.Boundary != "emergency_withdrawal_failed" {
 		t.Fatalf("emergency withdrawal marker=%q", marker.Boundary)
@@ -1607,6 +1607,9 @@ func liveHostdRebindEmergencyWithdrawalScenario(t *testing.T) {
 	case <-time.After(2 * time.Minute):
 		liveHostdRebindKillAndReap(t, child)
 		t.Fatal("failed emergency withdrawal did not fail-stop")
+	}
+	if !strings.Contains(child.stderr.String(), `"msg":"owned gateway emergency stop could not be verified"`) {
+		t.Fatal("failed emergency withdrawal did not report unverified shutdown")
 	}
 	if _, err := os.Stat(child.manifest.ReadyMarker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("failed emergency withdrawal exposed an API handler")
