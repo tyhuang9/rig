@@ -182,8 +182,15 @@ func newGatewayRebindCompositionFixture(t *testing.T) (gatewayRebindPredecessorF
 	gatewayRebindCommitInput, *gatewayRebindCompositionDriver,
 ) {
 	t.Helper()
-	f, input, template := newGatewayRebindCoordinatorFixtureWithPredecessor(t,
+	return newGatewayRebindCompositionFromPredecessor(t,
 		newGatewayRebindPredecessorFixtureWithEndpointAndLANApprover(t, false, '3', uuid.NewString()))
+}
+
+func newGatewayRebindCompositionFromPredecessor(t *testing.T, predecessor gatewayRebindPredecessorFixture) (
+	gatewayRebindPredecessorFixture, gatewayRebindCommitInput, *gatewayRebindCompositionDriver,
+) {
+	t.Helper()
+	f, input, template := newGatewayRebindCoordinatorFixtureWithPredecessor(t, predecessor)
 	runner := &gatewayRebindCompositionRunner{gatewayRebindTypedHandoverRuntimeRunner: &gatewayRebindTypedHandoverRuntimeRunner{
 		t: t, predecessorState: f.state, predecessor: gatewayRebindFixtureDockerObservation(t, f), finalID: strings.Repeat("9", 64)},
 		before: f.manager.runner}

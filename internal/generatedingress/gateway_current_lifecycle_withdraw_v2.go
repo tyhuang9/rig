@@ -23,6 +23,9 @@ type gatewayWithdrawalPlanV2 struct {
 	Before    gatewayCurrentRouteStateV2
 	Effective gatewayCurrentRouteStateV2
 	Intent    applifecycle.Intent
+	// Recorded means the protected withdrawal was already committed. The
+	// original SQL intent may still be pending, but commands are forbidden.
+	Recorded bool
 }
 
 // prepareGatewayWithdrawalLocked runs under the worker's effects lease and
@@ -47,13 +50,16 @@ func (m *Manager) prepareGatewayWithdrawalLocked(ctx context.Context, repo gatew
 		return gatewayWithdrawalPlanV2{}, errGatewayWithdrawalPlan
 	}
 	op := progress.Operation
-	anchor, err := m.readGatewayLifecycleRouteAnchorLocked(ctx, op.ApplicationID, op.Pins)
-	if err != nil {
-		return gatewayWithdrawalPlanV2{}, errGatewayWithdrawalPlan
-	}
-	retained, err := repo.RetainWithdrawal(ctx, claim, anchor)
-	if err != nil || !reflect.DeepEqual(retained.Operation, op) {
-		return gatewayWithdrawalPlanV2{}, errGatewayWithdrawalPlan
+	retained := progress
+	if len(progress.Pending) == 0 {
+		anchor, err := m.readGatewayLifecycleRouteAnchorLocked(ctx, op.ApplicationID, op.Pins)
+		if err != nil {
+			return gatewayWithdrawalPlanV2{}, errGatewayWithdrawalPlan
+		}
+		retained, err = repo.RetainWithdrawal(ctx, claim, anchor)
+		if err != nil || !reflect.DeepEqual(retained.Operation, op) {
+			return gatewayWithdrawalPlanV2{}, errGatewayWithdrawalPlan
+		}
 	}
 	selection, _, err := m.readGatewayCurrentProtectedSelectionLocked(ctx)
 	if err != nil || selection.V2 == nil || selection.Legacy != nil {
@@ -79,6 +85,16 @@ func gatewayCurrentWithdrawalPlanV2(state gatewayCurrentRouteStateV2,
 		return gatewayWithdrawalPlanV2{}, errGatewayWithdrawalPlan
 	}
 	op := progress.Operation
+	if intent.Request.Mode == applifecycle.EffectCommand && state.Apps[op.ApplicationID].Traffic == gatewayCurrentTrafficDormantV2 {
+		return recoverRecordedWithdrawalV2(state, progress, intent)
+	}
+	return proposeGatewayWithdrawalV2(state, progress, intent)
+}
+
+func proposeGatewayWithdrawalV2(state gatewayCurrentRouteStateV2, progress applifecycle.WorkerProgress,
+	intent applifecycle.Intent,
+) (gatewayWithdrawalPlanV2, error) {
+	op := progress.Operation
 	if _, err := gatewayCurrentLifecycleRouteAnchorV2(state, op.ApplicationID, op.Pins); err != nil {
 		return gatewayWithdrawalPlanV2{}, errGatewayWithdrawalPlan
 	}
@@ -90,7 +106,8 @@ func gatewayCurrentWithdrawalPlanV2(state gatewayCurrentRouteStateV2,
 	if intent.Request.Mode == applifecycle.EffectCommand {
 		// Only a running Stop or Restart has a withdrawal command. A repeated
 		// Stop on a dormant route must not replace the last traffic authority.
-		if state.Revision == math.MaxUint64 || target.Authority.DesiredRevision != op.ExpectedRevision {
+		previous, ok := previousServingAuthorityV2(progress)
+		if state.Revision == math.MaxUint64 || !ok || !reflect.DeepEqual(target.Authority, previous) {
 			return gatewayWithdrawalPlanV2{}, errGatewayWithdrawalPlan
 		}
 		desired := gatewayCurrentDesiredStoppedV2
@@ -108,13 +125,14 @@ func gatewayCurrentWithdrawalPlanV2(state gatewayCurrentRouteStateV2,
 		}
 		effective.Apps[op.ApplicationID] = app
 		effective.Revision++
+		var err error
 		effective.Digest, err = gatewayCurrentRouteStateDigestV2(effective)
 		if err != nil {
 			return gatewayWithdrawalPlanV2{}, errGatewayWithdrawalPlan
 		}
 	}
-	// Refuse an unrenderable projection before any future physical adapter
-	// could consume this proposal. No challenge or configuration bytes escape.
+	// Refuse an unrenderable projection before any physical command.
+	// No challenge or configuration bytes escape.
 	body, err := gatewayCurrentPhysicalConfigBytesV2(effective)
 	clear(body)
 	if err != nil {

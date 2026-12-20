@@ -18,7 +18,7 @@ type gatewayWithdrawalDriver struct {
 func (d gatewayWithdrawalDriver) applyLocked(ctx context.Context, repo gatewayWithdrawalRepository,
 	claim applifecycle.WorkerClaim, plan gatewayWithdrawalPlanV2,
 ) error {
-	if plan.Intent.Request.Mode == applifecycle.EffectObservationOnly {
+	if plan.Recorded || plan.Intent.Request.Mode == applifecycle.EffectObservationOnly {
 		return d.observeLocked(ctx, repo, claim, plan)
 	}
 	m := d.manager

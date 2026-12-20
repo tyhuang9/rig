@@ -145,6 +145,19 @@ func TestLifecycleWorkerProgressNewRevisionAfterCompleteHistory(t *testing.T) {
 	next := accepted.Operation
 	current := runningClaim(t, f, next.JobID)
 	requireProgress(t, f, current, next, BoundaryWithdraw, []EffectRequestV1{effectRequest(next, BoundaryWithdraw, "", EffectCommand)}, nil)
+	previous, err := intentByKey(context.Background(), f.db, op.JobID, BoundaryPublish, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := f.repo.ReadWorkerProgress(context.Background(), current)
+	if err != nil || read.PreviousPublication == nil || *read.PreviousPublication != previous {
+		t.Fatalf("missing previous publication: %v", err)
+	}
+	read.PreviousPublication.Request.ApplicationID = "mutated"
+	again, err := f.repo.ReadWorkerProgress(context.Background(), current)
+	if err != nil || again.PreviousPublication == nil || *again.PreviousPublication != previous {
+		t.Fatal("previous publication aliased the caller")
+	}
 	assertJournalCounts(t, f.db, op.JobID, 3, 3)
 	assertJournalCounts(t, f.db, next.JobID, 0, 0)
 }

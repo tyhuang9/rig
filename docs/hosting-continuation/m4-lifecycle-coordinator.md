@@ -362,6 +362,69 @@ remapped probes. It stopped concurrent sampling before restarting Caddy.
 Docker archive metadata, Docker networking, controller process recovery,
 power loss, native upgrades and access from another device remain unverified.
 
+### Recovering a saved withdrawal before the SQL receipt
+
+The private rebind worker holds the deployment-effects scope, manager mutex
+and gateway OS lock through the withdrawal receipt. The order is deliberate.
+
+1. Retain the intent once. Reconcile and observe the gateway under the
+   existing authority and inventory checks.
+2. For a command, recheck the current protected selection and pending
+   worker, then save the next protected revision. Reobserve the saved
+   configuration and its listeners. A stopped baseline is observation only
+   and leaves the existing route and traffic authority untouched.
+3. Reserve a short SQLite writer transaction. Check the running attempt,
+   intent, operation, active and desired heads and controller fences again.
+   Record one routes-absent receipt whose evidence binds the attempt,
+   pending intent and observed protected state digest. Verify the next
+   component roster before commit. No SQL writer spans Docker or file I/O.
+
+A retry after step 2 must still prove the original application anchor. For
+revision zero the prior serving authority was uninitialized. For a later
+revision the guarded operation history supplies the preceding completed
+publication. Rig reconstructs the previous target in memory, checks the
+pinned anchor, and reapplies the proposal in memory. The result must equal
+the selected record. Neighbor changes survive because the reconstruction
+uses their current records. The reconstructed state is never installed.
+
+A matching saved withdrawal permits only fresh observation. If traffic has
+returned, evidence is unavailable, or the prior authority does not match,
+the operation stays unresolved. After an uncertain SQL commit, read worker
+progress first. A completed boundary cannot authorize another receipt or
+another gateway effect. Restart from running advances to component stop.
+Start or Restart from stopped advances to component start. Stop always
+advances to the stop roster, including observation of already stopped slots.
+
+Local checks on 20 December 2026 used Go 1.26.7. Windows and Linux
+each passed 107 baseline cases. Before the additional attempt binding and
+SQLite reopen test, Windows and Linux with the race detector each passed
+223 cases. The final focused run at `8470b04` passed 27 cases per platform,
+including the concrete rebind fixture and receipt interruption. Discovery
+and passed names matched across platforms at each stage with no skips.
+The Linux focused command was
+
+```sh
+go test -race -count=1 -json -timeout=20m ./internal/applifecycle ./internal/generatedlifecycle ./internal/generatedingress -run '^Test(GatewayCurrentLifecycleWithdrawalRecord|WorkerWithdrawal|LifecycleWorkerProgressNewRevisionAfterCompleteHistory|GatewayRebindConcreteCompositionCommitsAndReplaysSameDockerState)'
+```
+
+The integration test committed a simulated gateway rebind with a real
+generated deployment, LAN approval, protected files and SQLite journal.
+A connection-local SQLite trigger interrupted the receipt insertion after
+the five gateway commands. The fixture released the effects and controller
+leases, closed the database and reopened it with a fresh manager. Attempt
+two recorded one receipt for the original intent without another Docker
+effect or a change to the protected bytes. The next boundary was component
+stop. Separate tests covered concurrent attempt changes during insertion,
+drift after a saved withdrawal, changes to a neighbor, prior publication
+mismatch, and all five withdrawal action and baseline combinations.
+
+The fixture simulates Docker and listener probes and keeps the test process
+alive. Separate-process recovery, production worker dispatch, actual Docker
+and LAN traffic, native upgrades, container effects and republication remain
+outside this evidence. Keep public actions disabled. Rollback must preserve
+the pending intent, protected route and receipt history. Never restore a
+serving projection solely because the SQL acknowledgment is missing.
+
 ### Ordinary deployment binding storage
 
 Each ordinary deployment needs an immutable binding to its accepted desired

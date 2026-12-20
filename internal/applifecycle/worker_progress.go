@@ -18,6 +18,10 @@ type WorkerProgress struct {
 	Missing   []EffectRequestV1
 	Pending   []Intent
 	Complete  bool
+	// PreviousPublication is the validated publish intent of the immediately
+	// preceding completed revision. It can identify an overwritten serving
+	// route during withdrawal recovery. It never authorizes a new effect.
+	PreviousPublication *Intent
 }
 
 // PendingWithdrawal validates the immutable operation and request carried by
@@ -86,6 +90,7 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 
 	validator := DeploymentBindingValidator{repository: r}
 	var progress WorkerProgress
+	var publication *Intent
 	var seen int64
 	err = validator.visitHistoryTx(ctx, tx, appID, func(operation Operation) error {
 		seen++
@@ -93,12 +98,17 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 			return ErrInvalidOperation
 		}
 		if seen < revision {
-			complete, err := completedOperationQuery(ctx, tx, operation)
+			effects, err := operationJournalQuery(ctx, tx, operation)
 			if err != nil {
 				return err
 			}
-			if !complete {
-				return ErrEffectNotAuthorized
+			for _, effect := range effects {
+				if effect.receipt == nil {
+					return ErrEffectNotAuthorized
+				}
+				if seen == revision-1 && effect.spec.key.Boundary == BoundaryPublish {
+					publication = effect.intent
+				}
 			}
 			return nil
 		}
@@ -120,6 +130,9 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 	}
 	if seen != revision || progress.Operation.JobID != claim.JobID() {
 		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	if progress.Boundary == BoundaryWithdraw && progress.Operation.Pins.BaselineDisposition == BaselineRunning {
+		progress.PreviousPublication = publication
 	}
 	return progress, nil
 }
