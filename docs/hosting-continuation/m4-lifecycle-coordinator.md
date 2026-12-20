@@ -482,7 +482,7 @@ test used one process and a simulated runtime. It did not publish traffic.
 
 ### Checking the withdrawn gateway during stop delivery
 
-`Retained.DispatchStops` runs only at the stop boundary for the selected
+`Retained.DispatchStops` handles withdrawal and stop for the selected
 generated V2 rebind domain. The caller must hold the deployment effects
 lease. The gateway holds its process and filesystem locks for the entire
 roster. A historical withdrawal identifies the target to inspect. Only a
@@ -503,7 +503,7 @@ Revalidate the current claim, deployment and pending intents in the writer.
 External operations run outside the SQL writer. A partial result reports
 committed receipts, leaving the remaining intents for a fresh attempt.
 
-On 20 December 2026 the Windows and Linux baselines each passed 34 cases.
+On 20 December 2026 the initial Windows and Linux baselines passed 34 cases.
 The expanded selection passed 72 matching cases on Windows and under the
 Linux race detector. All 57 cases in `internal/generatedlifecycle` also passed
 on both systems. Counts include subtests and overlap. The Linux race runs
@@ -515,13 +515,38 @@ go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle ./intern
 go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle -run '^Test(WorkerStop(Roster|Recovery|Command)|RetainedAdapterObservationOnlyStop|RetainedAdapterStopUsesCurrentRepositoryAuthorityAndNeverRemoves|RetainedAdapterPostEffectRefusalsReturnNoProofOrSecondCommand)'
 ```
 
-The SQLite test reopened the database twice and reacquired both leases.
-The third attempt found the original withdrawal and pending stop, refused
-further work after cancellation and left the protected route unchanged
-with no stop receipt.
-The worker tests interrupted a two-component restart after the first stop.
-Recovery recorded the first result before stopping the remaining member.
-Restoring either live or restart traffic independently blocked delivery.
+The worker accepts Stop and running Restart at either withdrawal or stop.
+A stopped Restart and a Start never enter this path. Before inspecting the
+daemon, check that the current worker owns a V2 rebind operation that
+includes a stop. Read the boundary again under both gateway locks. At
+withdrawal, apply or recover the route change and commit its receipt.
+At stop, skip withdrawal entirely. In both cases prove the route is still
+dormant before retaining the stop roster. A read error blocks delivery.
+
+The handoff test reopened SQLite three times and reacquired both leases
+on every attempt. The first attempt saved the route and lost the receipt.
+The second recovered the receipt and stopped before recording any component
+intent. The third retained the roster. The fourth found the original stop
+intent and refused further work after cancellation. The five simulated
+gateway changes happened only on the first attempt. The route bytes stayed
+unchanged on retry, and the interrupted worker wrote no stop receipt.
+
+A separate test held the manager and filesystem locks across all five
+changes and the first stop callback. Losing the release acknowledgment
+blocked the next attempt before Docker inspection. Worker tests recovered
+a two-component restart after the first stop. Restoring either live or
+restart traffic independently blocked delivery.
+
+The follow-up ran the complete lifecycle package on Windows and Linux,
+including the four new admission cases for a total of 61. The 38 focused
+handoff cases and the separate lock test passed on Windows and under
+the Linux race detector. The Linux commands were
+
+```sh
+go test -race -count=1 -json -timeout=20m ./internal/generatedingress -run '^Test(GatewayCurrentLifecycle(StopGateway|WithdrawalRecord))'
+go test -race -count=1 -json -timeout=20m ./internal/applifecycle ./internal/generatedlifecycle -run '^Test(LifecycleWorkerProgress|WorkerStopDispatch|WorkerWithdrawalRequiresV2AndCurrentBoundary)'
+go test -race -count=1 -json -timeout=20m ./internal/generatedingress -run '^TestGatewayCurrentLifecycleStopHandoffLock$'
+```
 
 These tests used simulated Docker and listener responses. An additional
 temporary Go overlay exercised compatibility with the start and health
