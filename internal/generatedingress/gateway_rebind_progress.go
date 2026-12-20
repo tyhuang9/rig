@@ -1524,6 +1524,9 @@ func scanGatewayRebindProgressForIntentV2Resolved(directory *stateStore, dataRoo
 	intent gatewayRebindProtectedIntentV2, checkpoint gatewayRebindPredecessorCheckpoint,
 	artifacts gatewayRebindHistoryGeneration, reader *generatedDomainProtectedReader,
 ) ([]gatewayRebindProgressSelection, error) {
+	if len(artifacts.progress) != 0 && !validGatewayRebindProtectedIntentV2(intent) {
+		return nil, errors.New("generated ingress typed rebind progress history is invalid")
+	}
 	sequences := make([]uint64, 0, len(artifacts.progress))
 	for sequence := range artifacts.progress {
 		sequences = append(sequences, sequence)
@@ -1551,7 +1554,9 @@ func scanGatewayRebindProgressForIntentV2Resolved(directory *stateStore, dataRoo
 		} else {
 			value, err = store.load()
 		}
-		if err != nil || !gatewayRebindProgressMatchesIntentV2(value, intent, result) {
+		// Both strict readers validate the record, including its digest,
+		// sequence and typed effect. Check its links to this scan's prefix.
+		if err != nil || !gatewayRebindProgressLinksToIntentV2(value, intent, result) {
 			return nil, errors.New("generated ingress typed rebind progress history is invalid")
 		}
 		result = append(result, gatewayRebindProgressSelection{Store: store, Generation: intent.Generation,
@@ -1570,8 +1575,15 @@ func scanGatewayRebindProgressForIntentV2Resolved(directory *stateStore, dataRoo
 func gatewayRebindProgressMatchesIntentV2(value gatewayRebindProgressRecord,
 	intent gatewayRebindProtectedIntentV2, previous []gatewayRebindProgressSelection,
 ) bool {
-	if !validGatewayRebindProtectedIntentV2(intent) || !validGatewayRebindProgressRecord(value) ||
-		value.Generation != intent.Generation || value.OperationID != intent.OperationID ||
+	return validGatewayRebindProtectedIntentV2(intent) && validGatewayRebindProgressRecord(value) &&
+		gatewayRebindProgressLinksToIntentV2(value, intent, previous)
+}
+
+// Both the intent and the record must already have passed their full validation.
+func gatewayRebindProgressLinksToIntentV2(value gatewayRebindProgressRecord,
+	intent gatewayRebindProtectedIntentV2, previous []gatewayRebindProgressSelection,
+) bool {
+	if value.Generation != intent.Generation || value.OperationID != intent.OperationID ||
 		value.ProtectedIntentDigest != intent.Digest {
 		return false
 	}
@@ -1657,7 +1669,6 @@ func gatewayRebindTypedEffectMatchesIntent(value gatewayRebindTypedEffectProgres
 ) bool {
 	planDigest, planErr := gatewayRebindTypedStagePlanDigest(intent)
 	if planErr != nil || value.StagePlanDigest != planDigest ||
-		!validGatewayRebindTypedEffectProgress(value, prior.Sequence+1) ||
 		value.ConfigVolume != nil && value.ConfigVolume.Name != intent.Identity.ConfigVolume ||
 		value.DataVolume != nil && value.DataVolume.Name != intent.Identity.DataVolume ||
 		!gatewayRebindTypedEffectSemanticMatch(value, intent, prior) {
