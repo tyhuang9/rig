@@ -175,6 +175,11 @@ func (r *Retained) Stop(ctx context.Context, claim applifecycle.WorkerClaim, com
 		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
 	}
 	guard := func(guardContext context.Context) error {
+		// StopRetained returns an exact stopped observation without a command.
+		// A stopped baseline permits only that path, even if the target drifted.
+		if expected.Intent.Request.Mode != applifecycle.EffectCommand {
+			return ErrRetainedAuthority
+		}
 		refreshed, guardErr := r.repository.PendingRuntimeBoundary(guardContext, claim, applifecycle.BoundaryStop, component)
 		if guardErr != nil || !applifecycle.SameRuntimePendingAuthority(expected, refreshed) {
 			return retainedAuthorityError(guardErr)

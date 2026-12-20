@@ -102,6 +102,54 @@ func TestRetainedAdapterStopUsesCurrentRepositoryAuthorityAndNeverRemoves(t *tes
 	}
 }
 
+func TestRetainedAdapterObservationOnlyStopNeverIssuesCommands(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		state     string
+		drift     bool
+		wantProof bool
+	}{
+		{name: "unexpected running", state: "running"},
+		{name: "already stopped", state: "exited", wantProof: true},
+		{name: "missing", state: "absent"},
+		{name: "worker changed during inspection", state: "exited", drift: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newRetainedAdapterFixture(t, 1, applifecycle.Stop, applifecycle.BaselineStopped)
+			f.setAll(test.state)
+			writeAdapterEffect(t, f, applifecycle.BoundaryWithdraw, "", applifecycle.EffectObservationOnly, applifecycle.OutcomeRoutesAbsent)
+			component := f.operation.Pins.Components[0].Name
+			intent := beginAdapterEffect(t, f, applifecycle.BoundaryStop, component, applifecycle.EffectObservationOnly)
+			if test.drift {
+				f.runner.armAfterNextObservation(func() {
+					mustExec(t, f.db, `UPDATE jobs SET attempt=attempt+1 WHERE id=?`, f.operation.JobID)
+				})
+			}
+			proof, err := f.adapter.Stop(f.ctx, f.claim, component, time.Second)
+			for _, kind := range f.runner.kinds() {
+				switch kind {
+				case "container inspect", "image inspect", "network inspect":
+				default:
+					t.Fatalf("unexpected command during observation-only stop: %s", kind)
+				}
+			}
+			if f.runner.count("container inspect") == 0 {
+				t.Fatal("did not check the retained target")
+			}
+			if !test.wantProof {
+				if err == nil || proof != (applifecycle.EffectProofV1{}) {
+					t.Fatalf("issued proof for unverified stop: %v", err)
+				}
+				return
+			}
+			if err != nil || proof.Outcome != applifecycle.OutcomeContainerStopped || proof.ComponentName != component || proof.IntentDigest != intent.RequestDigest {
+				t.Fatalf("missing exact stopped observation: %v", err)
+			}
+			observeAdapterProof(t, f, proof)
+		})
+	}
+}
+
 func TestRetainedAdapterUnknownComponentBlocksOtherReservedStart(t *testing.T) {
 	fixture := newRetainedAdapterFixture(t, 2, applifecycle.Start, applifecycle.BaselineStopped)
 	fixture.setAll("exited")
