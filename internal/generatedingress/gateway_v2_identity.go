@@ -1958,9 +1958,19 @@ func (m *Manager) probeGatewayV2ContainerChallenge(ctx context.Context, caddyID,
 // listener. Proxy environment variables and redirects are disabled so the
 // result describes only the selected local address.
 func probeGatewayV2HostStatus(ctx context.Context, address string, port uint16, host, path string) gatewayV2HostProbeResult {
+	return probeGatewayV2HostResponse(ctx, address, port, host, path, false)
+}
+
+// Withdrawal needs to distinguish an empty Caddy fallback from an app's
+// own 404 page. Never retain that page or treat an incomplete read as empty.
+func probeGatewayV2HostResponse(ctx context.Context, address string, port uint16, host, path string,
+	withdrawal bool,
+) gatewayV2HostProbeResult {
 	parsed, err := netip.ParseAddr(address)
 	challengePath := strings.HasPrefix(path, gatewayV2ChallengePathPrefix) && validSHA256(strings.TrimPrefix(path, gatewayV2ChallengePathPrefix))
-	if ctx == nil || err != nil || !parsed.Is4() || port == 0 || (!validName(host, 253) && host != parsed.String()) || (path != "/" && !challengePath) {
+	apiFallback := withdrawal && (path == "/api" || path == "/api/")
+	if ctx == nil || err != nil || !parsed.Is4() || port == 0 || (!validName(host, 253) && host != parsed.String()) ||
+		(path != "/" && !challengePath && !apiFallback) {
 		return gatewayV2HostProbeResult{}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1998,6 +2008,15 @@ func probeGatewayV2HostStatus(ctx context.Context, address string, port uint16, 
 	}
 	status := response.StatusCode
 	body := ""
+	if withdrawal && !challengePath && status == http.StatusNotFound {
+		var first [1]byte
+		n, readErr := io.ReadFull(response.Body, first[:])
+		clear(first[:])
+		if n != 0 || readErr != io.EOF {
+			_ = response.Body.Close()
+			return gatewayV2HostProbeResult{Status: status, Connected: connected.Load()}
+		}
+	}
 	if challengePath {
 		bodyBytes, readErr := io.ReadAll(io.LimitReader(response.Body, 256))
 		if readErr != nil || len(bodyBytes) >= 256 {
