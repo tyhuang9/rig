@@ -19,7 +19,7 @@ type WorkerClaim struct {
 }
 
 func WorkerClaimFor(job jobs.Job) (WorkerClaim, error) {
-	if job.ID == "" || job.Attempt < 1 || job.Status != string(jobs.Running) {
+	if job.ID == "" || job.Attempt < 1 || job.Status != string(jobs.Running) || job.Phase == "cancelling" {
 		return WorkerClaim{}, ErrEffectNotAuthorized
 	}
 	return WorkerClaim{jobID: job.ID, attempt: job.Attempt}, nil
@@ -27,6 +27,25 @@ func WorkerClaimFor(job jobs.Job) (WorkerClaim, error) {
 
 func (c WorkerClaim) JobID() string { return c.jobID }
 func (c WorkerClaim) Attempt() int  { return c.attempt }
+
+// Check the phase as well as the status. A cancellation marker blocks a
+// running attempt even when its status has not moved to waiting_external.
+// Only new writes require this check. Exact replays remain historical reads.
+func (c WorkerClaim) checkJournalWriter(ctx context.Context, tx *sql.Tx, jobID string) error {
+	if c.jobID != jobID || c.attempt < 1 {
+		return ErrEffectNotAuthorized
+	}
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs
+		WHERE id=? AND attempt=? AND status='running' AND phase<>'cancelling')`,
+		jobID, c.attempt).Scan(&active); err != nil {
+		return err
+	}
+	if !active {
+		return ErrEffectNotAuthorized
+	}
+	return nil
+}
 
 // BeginBoundaryTx retains a finite pending boundary. A Created=false replay is
 // historical data and is never permission to issue the effect.
@@ -51,8 +70,8 @@ func (r *Repository) BeginBoundaryTx(ctx context.Context, tx *sql.Tx, claim Work
 	if !errors.Is(err, ErrEffectNotFound) {
 		return Intent{}, false, err
 	}
-	if claim.jobID != operation.JobID || claim.attempt < 1 {
-		return Intent{}, false, ErrEffectNotAuthorized
+	if err := claim.checkJournalWriter(ctx, tx, operation.JobID); err != nil {
+		return Intent{}, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT application_lifecycle_journal`); err != nil {
 		return Intent{}, false, err
@@ -67,6 +86,9 @@ func (r *Repository) BeginBoundaryTx(ctx context.Context, tx *sql.Tx, claim Work
 	}
 	intent, err := intentByKey(ctx, tx, operation.JobID, request.Boundary, request.ComponentName)
 	if err != nil {
+		return Intent{}, false, failJournalSavepoint(tx, err)
+	}
+	if err := claim.checkJournalWriter(ctx, tx, operation.JobID); err != nil {
 		return Intent{}, false, failJournalSavepoint(tx, err)
 	}
 	if err := releaseJournalSavepoint(tx); err != nil {
@@ -99,8 +121,8 @@ func (r *Repository) ObserveBoundaryTx(ctx context.Context, tx *sql.Tx, claim Wo
 	if !errors.Is(err, ErrEffectNotFound) {
 		return Receipt{}, false, err
 	}
-	if claim.jobID != intent.JobID || claim.attempt < 1 {
-		return Receipt{}, false, ErrEffectNotAuthorized
+	if err := claim.checkJournalWriter(ctx, tx, intent.JobID); err != nil {
+		return Receipt{}, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT application_lifecycle_journal`); err != nil {
 		return Receipt{}, false, err
@@ -115,6 +137,9 @@ func (r *Repository) ObserveBoundaryTx(ctx context.Context, tx *sql.Tx, claim Wo
 	}
 	receipt, err := receiptByKey(ctx, tx, intent.JobID, intent.Key.Boundary, intent.Key.ComponentName)
 	if err != nil {
+		return Receipt{}, false, failJournalSavepoint(tx, err)
+	}
+	if err := claim.checkJournalWriter(ctx, tx, intent.JobID); err != nil {
 		return Receipt{}, false, failJournalSavepoint(tx, err)
 	}
 	if err := releaseJournalSavepoint(tx); err != nil {
@@ -144,7 +169,7 @@ func (r *Repository) AuthorizePending(ctx context.Context, claim WorkerClaim, in
 		JOIN jobs j ON j.id=o.job_id
 		JOIN application_desired_lifecycle_heads h ON h.app_id=o.app_id AND h.revision_number=o.desired_revision
 		WHERE i.job_id=? AND i.boundary=? AND i.component_name=? AND i.request_digest=?
-		  AND j.status='running' AND j.attempt=? AND j.type=o.action
+		  AND j.status='running' AND j.phase<>'cancelling' AND j.attempt=? AND j.type=o.action
 		  AND j.resource_type='application' AND j.resource_id=o.app_id AND j.requested_by=o.actor_id
 		  AND NOT EXISTS (SELECT 1 FROM application_lifecycle_effect_receipts r
 		                  WHERE r.job_id=i.job_id AND r.boundary=i.boundary AND r.component_name=i.component_name)`,

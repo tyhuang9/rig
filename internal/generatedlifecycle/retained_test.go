@@ -584,7 +584,7 @@ func newRetainedAdapterFixture(t *testing.T, componentCount int, action applifec
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter, err := NewRetained(repo, engine)
+	adapter, err := NewRetained(db, engine)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package applifecycle
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 
 	"github.com/hostd/hostd/internal/appaccess"
@@ -32,27 +33,12 @@ func (r *Repository) RetainStartRoster(ctx context.Context, claim WorkerClaim) e
 		return err
 	}
 	defer tx.Rollback()
-	progress, err := r.workerProgressTx(ctx, tx, claim)
+	progress, err := r.GuardedWorkerProgressTx(ctx, tx, claim)
 	if err != nil {
 		return err
 	}
 	if progress.Boundary != BoundaryStart {
 		return ErrEffectNotAuthorized
-	}
-	if err := appaccess.CheckGatewayRebindFenceTx(ctx, tx); err != nil {
-		return errors.Join(ErrEffectNotAuthorized, err)
-	}
-
-	// The pending-start fence is controller-wide. A prior partial write for
-	// this operation is recoverable, but a foreign unresolved start is not.
-	err = scanStartIntentsQuery(ctx, tx, func(owner Operation, _ Intent, receipt *Receipt) (bool, error) {
-		if receipt == nil && owner.JobID != claim.JobID() {
-			return false, ErrEffectNotAuthorized
-		}
-		return false, nil
-	})
-	if err != nil {
-		return err
 	}
 	for _, request := range progress.Missing {
 		if _, created, err := r.BeginBoundaryTx(ctx, tx, claim, progress.Operation, request); err != nil {
@@ -64,7 +50,7 @@ func (r *Repository) RetainStartRoster(ctx context.Context, claim WorkerClaim) e
 	if len(progress.Missing) != 0 {
 		// Refuse a changed attempt, graph or roster before committing even
 		// when a storage hook reports a successful INSERT.
-		current, err := r.workerProgressTx(ctx, tx, claim)
+		current, err := r.GuardedWorkerProgressTx(ctx, tx, claim)
 		if err != nil {
 			return err
 		}
@@ -78,4 +64,32 @@ func (r *Repository) RetainStartRoster(ctx context.Context, claim WorkerClaim) e
 		return err
 	}
 	return tx.Commit()
+}
+
+// GuardedWorkerProgressTx checks the worker's full history and controller-wide
+// exclusions in the caller's transaction. Callers hold the matching deployment
+// effects scope. This read alone never permits a command or proves a receipt.
+func (r *Repository) GuardedWorkerProgressTx(ctx context.Context, tx *sql.Tx, claim WorkerClaim) (WorkerProgress, error) {
+	if r == nil || r.db == nil || ctx == nil || tx == nil || claim.JobID() == "" || claim.Attempt() < 1 {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	progress, err := r.workerProgressTx(ctx, tx, claim)
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	if err := appaccess.CheckGatewayRebindFenceTx(ctx, tx); err != nil {
+		return WorkerProgress{}, errors.Join(ErrEffectNotAuthorized, err)
+	}
+	// A partial write for this job is recoverable. A foreign unresolved
+	// start blocks progress even after the owning job has stopped running.
+	err = scanStartIntentsQuery(ctx, tx, func(owner Operation, _ Intent, receipt *Receipt) (bool, error) {
+		if receipt == nil && owner.JobID != claim.JobID() {
+			return false, ErrEffectNotAuthorized
+		}
+		return false, nil
+	})
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	return progress, nil
 }
