@@ -160,6 +160,21 @@ func TestLifecycleWorkerProgressNewRevisionAfterCompleteHistory(t *testing.T) {
 	}
 	assertJournalCounts(t, f.db, op.JobID, 3, 3)
 	assertJournalCounts(t, f.db, next.JobID, 0, 0)
+	writeEffect(t, f, current, next, BoundaryWithdraw, "", EffectCommand, OutcomeRoutesAbsent)
+	withdrawn, err := f.repo.ReadWorkerProgress(context.Background(), current)
+	if err != nil || withdrawn.Boundary != BoundaryStop || withdrawn.CompletedWithdrawal == nil ||
+		withdrawn.CompletedWithdrawal.JobID != next.JobID || withdrawn.PreviousPublication == nil || *withdrawn.PreviousPublication != previous {
+		t.Fatalf("stop lost its history: %v", err)
+	}
+	withdrawn.CompletedWithdrawal.Request.ApplicationID = "mutated"
+	check, err := f.repo.ReadWorkerProgress(context.Background(), current)
+	if err != nil || check.CompletedWithdrawal == nil || check.CompletedWithdrawal.Request.ApplicationID != next.ApplicationID {
+		t.Fatal("stop history aliased the caller")
+	}
+	if _, err := check.PendingWithdrawal(); err == nil {
+		t.Fatal("completed withdrawal became pending")
+	}
+	assertJournalCounts(t, f.db, next.JobID, 1, 1)
 }
 
 func TestLifecycleWorkerProgressRefusals(t *testing.T) {
