@@ -793,7 +793,7 @@ func generatedDomainAssertOuterStableForms(t *testing.T) {
 			t.Fatal(err)
 		}
 		protected, err := readGeneratedDomainProtectedStartup(context.Background(), fixture.dataRoot)
-		if err != nil || !generatedDomainCompletedRebindHistoryMatchesCurrent(database, protected) {
+		if err != nil || !generatedDomainCompletedRebindHistoryMatchesCurrent(database, protected, true) {
 			t.Fatalf("completed native abort history was not bound: err=%v protected=%#v", err, protected.rebind)
 		}
 		t.Run("unrelated_history_refuses", func(t *testing.T) {
@@ -802,7 +802,7 @@ func generatedDomainAssertOuterStableForms(t *testing.T) {
 				database.Gateway.Rebind.History...)
 			crossed.Gateway.Rebind.History = append(crossed.Gateway.Rebind.History,
 				database.Gateway.Rebind.History[0])
-			if generatedDomainCompletedRebindHistoryMatchesCurrent(crossed, protected) {
+			if generatedDomainCompletedRebindHistoryMatchesCurrent(crossed, protected, true) {
 				t.Fatal("unrelated duplicate retained history was accepted")
 			}
 		})
@@ -810,7 +810,7 @@ func generatedDomainAssertOuterStableForms(t *testing.T) {
 			crossed := database
 			entry := database.Gateway.Rebind.History[0]
 			crossed.Gateway.Rebind.Active = &entry
-			if generatedDomainCompletedRebindHistoryMatchesCurrent(crossed, protected) {
+			if generatedDomainCompletedRebindHistoryMatchesCurrent(crossed, protected, true) {
 				t.Fatal("active retained history was accepted as completed")
 			}
 		})
@@ -822,7 +822,7 @@ func generatedDomainAssertOuterStableForms(t *testing.T) {
 			entry.Commands = append([]appaccess.GatewayRebindTransitionCommand(nil), entry.Commands...)
 			entry.Commands[len(entry.Commands)-1].TerminalReceiptDigest = strings.Repeat("f", 64)
 			crossed.Gateway.Rebind.History[0] = entry
-			if generatedDomainCompletedRebindHistoryMatchesCurrent(crossed, protected) {
+			if generatedDomainCompletedRebindHistoryMatchesCurrent(crossed, protected, true) {
 				t.Fatal("crossed retained terminal was accepted")
 			}
 		})

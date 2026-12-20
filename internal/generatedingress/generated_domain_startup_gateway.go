@@ -7,6 +7,7 @@ import (
 
 	"github.com/hostd/hostd/internal/appaccess"
 	"github.com/hostd/hostd/internal/deployments"
+	"github.com/hostd/hostd/internal/generatedruntimestate"
 )
 
 const generatedDomainBootstrapVolumeNonceLabel = "io.rig.bootstrap-volume-nonce"
@@ -778,7 +779,7 @@ func generatedDomainStartupRecoveries(database deployments.GeneratedDomainStartu
 		}
 		result = append(result, generatedDomainStartupRecovery{kind: generatedDomainStartupRecoveryRebind,
 			operationID: operationID})
-	} else if !generatedDomainCompletedRebindHistoryMatchesCurrent(database, protected) {
+	} else if !generatedDomainCompletedRebindHistoryMatchesCurrent(database, protected, len(result) == 0) {
 		return nil, false
 	}
 	return canonicalGeneratedDomainStartupRecoveries(result), true
@@ -1372,8 +1373,38 @@ func generatedDomainCurrentV2UpgradeExpectationValid(value generatedDomainGatewa
 		gatewayCurrentV2MatchesSelectedOrigin(*value.currentV2, selection)
 }
 
-func generatedDomainCompletedRebindHistoryMatchesCurrent(database deployments.GeneratedDomainStartupSnapshot,
+// A completed rebind still owns its gateway during a later route switch.
+// This check authenticates history only. It cannot select a stable gateway or
+// authorize effects. Cold construction must prove the exact successor group,
+// activation receipt (if draining), protected transition and physical routes.
+func generatedDomainPendingRebindRouteMatchesHistory(database deployments.GeneratedDomainStartupSnapshot,
 	protected generatedDomainProtectedStartupSnapshot,
+) bool {
+	candidates := generatedDomainCurrentGatewayCandidates(database, protected, false)
+	if len(candidates) != 1 || candidates[0].kind != generatedDomainGatewayCurrentV1 {
+		return false
+	}
+	state := candidates[0].currentV1
+	if state == nil || state.Lineage.Kind != appaccess.GatewayRebindSourceGatewayRebind ||
+		state.Pending == nil || state.Pending.Kind != gatewayV2PendingRouteSwitch || state.LANRecovery != nil {
+		return false
+	}
+	if _, err := gatewayCurrentTransitionFromPending(*state); err != nil {
+		return false
+	}
+	matches := 0
+	for _, deployment := range database.Runtime.Deployments {
+		if deployment.AppID == state.Pending.AppID && deployment.CandidateSlot == string(state.Pending.Proposed.Route.Slot) &&
+			(deployment.Phase == generatedruntimestate.PhaseSwitchingRoute || deployment.Phase == generatedruntimestate.PhaseDraining) {
+			matches++
+		}
+	}
+	return matches == 1 && gatewayCurrentAuthorityHasDatabaseCommit(database.Gateway.Rebind.History,
+		database.Gateway.Rebind.CurrentDatabaseCommittedEvent, gatewayCurrentAuthority(state.Lineage))
+}
+
+func generatedDomainCompletedRebindHistoryMatchesCurrent(database deployments.GeneratedDomainStartupSnapshot,
+	protected generatedDomainProtectedStartupSnapshot, allowPendingRoute bool,
 ) bool {
 	if !protected.hasRebind || len(protected.rebindArtifacts) == 0 {
 		return true
@@ -1382,6 +1413,9 @@ func generatedDomainCompletedRebindHistoryMatchesCurrent(database deployments.Ge
 		return false
 	}
 	candidates := generatedDomainCommittedAndCurrentGatewayCandidates(database, protected, true)
+	if allowPendingRoute && len(candidates) == 0 {
+		return generatedDomainPendingRebindRouteMatchesHistory(database, protected)
+	}
 	candidates, valid := generatedDomainCollapseCurrentV2Sources(candidates)
 	if !valid || len(candidates) != 1 {
 		return false
