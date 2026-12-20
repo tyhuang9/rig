@@ -41,8 +41,15 @@ func TestLiveRetainedRestartRecovery(t *testing.T) {
 func runRetainedRestartRecovery(t *testing.T, f *retainedAdapterFixture) {
 	t.Helper()
 	writeAdapterEffect(t, f, applifecycle.BoundaryWithdraw, "", applifecycle.EffectCommand, applifecycle.OutcomeRoutesAbsent)
+	// The worker must see both stop intents before either target can change.
 	for _, component := range f.operation.Pins.Components {
 		beginAdapterEffect(t, f, applifecycle.BoundaryStop, component.Name, applifecycle.EffectCommand)
+	}
+	stops, err := f.repo.ReadWorkerProgress(f.ctx, f.claim)
+	if err != nil || stops.Boundary != applifecycle.BoundaryStop || len(stops.Missing) != 0 || len(stops.Pending) != 2 {
+		t.Fatalf("incomplete retained stop roster: %v", err)
+	}
+	for _, component := range f.operation.Pins.Components {
 		proof, err := f.adapter.Stop(f.ctx, f.claim, component.Name, 5*time.Second)
 		if err != nil || proof.Outcome != applifecycle.OutcomeContainerStopped {
 			t.Fatalf("stop %s: %v", component.Name, err)
