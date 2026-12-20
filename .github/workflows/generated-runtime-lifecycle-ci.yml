@@ -284,6 +284,58 @@ jobs:
             exit 1
           fi
 
+  retained-restart:
+    name: Recover a retained API and web restart in Docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        timeout-minutes: 2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        timeout-minutes: 3
+        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+        with:
+          go-version: 1.26.7
+          cache: false
+
+      - name: Prove restart recovery after the first receipt rolls back
+        timeout-minutes: 13
+        shell: bash
+        env:
+          RIG_RUN_LIVE_GENERATED_RUNTIME: "1"
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD 'HEAD^{tree}'
+          docker version --format 'Docker CLI={{.Client.Version}} Engine={{.Server.Version}}'
+          output="$(mktemp)"
+          trap 'rm -f "$output"' EXIT
+          go test -tags live_docker -json -count=1 -timeout=11m ./internal/generatedlifecycle -run '^Test(LiveRetainedRestartRecovery|RetainedRestart.*)$' | tee "$output"
+          jq -es '
+            [ .[] | select(.Package == "github.com/hostd/hostd/internal/generatedlifecycle") ] |
+            (all(.[]; .Action != "skip" and .Action != "fail")) and
+            ([ .[] | select(.Action == "pass" and .Test != null) | .Test ] | sort ==
+              ["TestLiveRetainedRestartRecovery","TestRetainedRestartImageInputs","TestRetainedRestartRecoveryTranscript","TestRetainedRestartResourceIDs"]) and
+            ([ .[] | select(.Action == "pass" and .Test == null) ] | length == 1)
+          ' "$output" > /dev/null
+
+      - name: Check that the disposable runner has no retained resources
+        if: always()
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          containers="$(docker container ls -aq --filter label=io.rig.managed=generated-runtime)"
+          networks="$(docker network ls -q --filter label=io.rig.managed)"
+          images="$(docker image ls -q --filter label=io.rig.managed=generated-image)"
+          if [[ -n "$containers" || -n "$networks" || -n "$images" ]]; then
+            echo 'Retained restart fixture left resources behind.' >&2
+            exit 1
+          fi
+
   generated-runtime-race:
     name: Generated runtime race tests (${{ matrix.suite }})
     runs-on: ubuntu-24.04
