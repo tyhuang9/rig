@@ -581,6 +581,12 @@ func (m *Manager) applyCommittedV2RoutesGuarded(ctx context.Context, state gatew
 }
 
 func (m *Manager) copyGatewayV2Config(ctx context.Context, containerID string, contents []byte, filename string) error {
+	return m.copyGatewayV2ConfigGuarded(ctx, containerID, contents, filename, nil)
+}
+
+func (m *Manager) copyGatewayV2ConfigGuarded(ctx context.Context, containerID string, contents []byte, filename string,
+	guard func() error,
+) error {
 	defer clear(contents)
 	if !validSHA256(containerID) {
 		return &Error{Code: DiagnosticIngressDrift}
@@ -611,6 +617,9 @@ func (m *Manager) copyGatewayV2Config(ctx context.Context, containerID string, c
 	if err != nil || !created.Mode().IsRegular() || file.Close() != nil {
 		file.Close()
 		return &Error{Code: DiagnosticIngressUnavailable}
+	}
+	if guard != nil && guard() != nil {
+		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	installed, err := os.Lstat(path)
 	if err != nil || !installed.Mode().IsRegular() || installed.Mode()&os.ModeSymlink != 0 || generatedIngressPathIsReparsePoint(path) || !os.SameFile(created, installed) || !m.validWorkingDirectory() {

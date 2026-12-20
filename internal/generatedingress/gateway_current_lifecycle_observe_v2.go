@@ -39,8 +39,7 @@ func (d gatewayWithdrawalObserver) observeLocked(ctx context.Context, repo gatew
 	claim applifecycle.WorkerClaim, plan gatewayWithdrawalPlanV2,
 ) error {
 	m := d.manager
-	if m == nil || repo == nil || d.preflight == nil || d.hostProbe == nil || d.servingProbe == nil || d.containerProbe == nil ||
-		m.options.RebindFenceCheck == nil || claim.JobID() == "" || claim.Attempt() < 1 {
+	if m == nil {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	leave, err := deploymenteffects.EnterScope(ctx, m.options.WorkingDirectory)
@@ -48,46 +47,52 @@ func (d gatewayWithdrawalObserver) observeLocked(ctx context.Context, repo gatew
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	defer leave()
-	read := func() (gatewayCurrentPhysicalTarget, error) {
-		invalid := func() (gatewayCurrentPhysicalTarget, error) {
-			return gatewayCurrentPhysicalTarget{}, gatewayCurrentPhysicalDriverError(ctx)
-		}
-		if ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
-			return invalid()
-		}
-		selected, _, err := m.readGatewayCurrentProtectedSelectionLocked(ctx)
-		if err != nil || selected.Legacy != nil || selected.V2 == nil ||
-			selected.V2.Source.Kind != gatewayCurrentSelectionRebind || selected.V2.Source.State == nil {
-			return invalid()
-		}
-		progress, err := repo.ReadWithdrawalProgress(ctx, claim)
-		if err != nil || progress.Operation.JobID != claim.JobID() || plan.Intent.WriterAttempt > claim.Attempt() {
-			return invalid()
-		}
-		expected, err := gatewayCurrentWithdrawalPlanV2(selected.V2.State, progress)
-		if err != nil || !reflect.DeepEqual(expected, plan) ||
-			d.preflight(expected.Effective.Profile) != nil || m.options.RebindFenceCheck(ctx) != nil ||
-			ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
-			return invalid()
-		}
-		return gatewayCurrentPhysicalTargetFor(selected.V2.Source, *selected.V2.Source.State, nil, nil)
-	}
-	target, err := read()
+	target, err := d.withdrawalTargetLocked(ctx, repo, claim, plan)
 	if err != nil || !d.matchesWithdrawal(ctx, target, plan.Effective) {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
-	confirmed, err := read()
+	confirmed, err := d.withdrawalTargetLocked(ctx, repo, claim, plan)
 	if err != nil || !reflect.DeepEqual(target, confirmed) || ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	return nil
 }
 
+func (d gatewayWithdrawalObserver) withdrawalTargetLocked(ctx context.Context, repo gatewayWithdrawalRepository,
+	claim applifecycle.WorkerClaim, plan gatewayWithdrawalPlanV2,
+) (gatewayCurrentPhysicalTarget, error) {
+	invalid := func() (gatewayCurrentPhysicalTarget, error) {
+		return gatewayCurrentPhysicalTarget{}, gatewayCurrentPhysicalDriverError(ctx)
+	}
+	m := d.manager
+	if m == nil || repo == nil || d.preflight == nil || d.hostProbe == nil || d.servingProbe == nil || d.containerProbe == nil ||
+		m.options.RebindFenceCheck == nil || claim.JobID() == "" || claim.Attempt() < 1 ||
+		ctx == nil || ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
+		return invalid()
+	}
+	selected, _, err := m.readGatewayCurrentProtectedSelectionLocked(ctx)
+	if err != nil || selected.Legacy != nil || selected.V2 == nil ||
+		selected.V2.Source.Kind != gatewayCurrentSelectionRebind || selected.V2.Source.State == nil {
+		return invalid()
+	}
+	target, err := gatewayCurrentPhysicalTargetFor(selected.V2.Source, *selected.V2.Source.State, nil, nil)
+	if err != nil || d.preflight(selected.V2.State.Profile) != nil || m.options.RebindFenceCheck(ctx) != nil {
+		return invalid()
+	}
+	progress, err := repo.ReadWithdrawalProgress(ctx, claim)
+	if err != nil || progress.Operation.JobID != claim.JobID() || plan.Intent.WriterAttempt > claim.Attempt() {
+		return invalid()
+	}
+	expected, err := gatewayCurrentWithdrawalPlanV2(selected.V2.State, progress)
+	if err != nil || !reflect.DeepEqual(expected, plan) || ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
+		return invalid()
+	}
+	return target, nil
+}
+
 // Use the terminal for immutable Docker ownership only. The V2 projection
 // supplies the retained network census and the separate serving endpoints.
-func (d gatewayWithdrawalObserver) matchesWithdrawal(ctx context.Context, target gatewayCurrentPhysicalTarget,
-	state gatewayCurrentRouteStateV2,
-) bool {
+func gatewayWithdrawalProjection(target gatewayCurrentPhysicalTarget, state gatewayCurrentRouteStateV2) (gatewayCurrentProjectionV2, bool) {
 	projection, err := projectGatewayCurrentStateV2(state)
 	if err != nil || len(projection.DormantApps) == 0 || state.SourceV1 == nil ||
 		!validGatewayCurrentPhysicalTarget(target) || target.Pending != nil || target.LANRecovery != nil ||
@@ -95,14 +100,24 @@ func (d gatewayWithdrawalObserver) matchesWithdrawal(ctx context.Context, target
 		!gatewayCurrentV2MatchesSelectedOrigin(state, gatewayCurrentSelection{
 			Kind: gatewayCurrentSelectionRebind, Lineage: target.Lineage, State: &target.State,
 		}) {
-		return false
+		return gatewayCurrentProjectionV2{}, false
 	}
 	for _, app := range projection.RetainedApps {
 		for _, endpoint := range app.Route.Endpoints {
 			if normalizeID(endpoint.ContainerID) == target.Resources.FinalContainer.ID {
-				return false
+				return gatewayCurrentProjectionV2{}, false
 			}
 		}
+	}
+	return projection, true
+}
+
+func (d gatewayWithdrawalObserver) matchesWithdrawal(ctx context.Context, target gatewayCurrentPhysicalTarget,
+	state gatewayCurrentRouteStateV2,
+) bool {
+	projection, ok := gatewayWithdrawalProjection(target, state)
+	if !ok {
+		return false
 	}
 	expected, err := gatewayCurrentPhysicalConfigBytesV2(state)
 	if err != nil {
@@ -130,9 +145,17 @@ func (d gatewayWithdrawalObserver) matchesWithdrawal(ctx context.Context, target
 func (d gatewayWithdrawalObserver) checkListeners(ctx context.Context, id string, state gatewayCurrentRouteStateV2,
 	projection gatewayCurrentProjectionV2,
 ) bool {
+	return d.checkWithdrawalListeners(ctx, id, state, projection, "")
+}
+
+// During withdrawal only the retiring app may have unhealthy upstreams.
+// Caddy must still own and answer its static challenge on every bound listener.
+func (d gatewayWithdrawalObserver) checkWithdrawalListeners(ctx context.Context, id string, state gatewayCurrentRouteStateV2,
+	projection gatewayCurrentProjectionV2, withdrawing string,
+) bool {
 	token, err := gatewayCurrentPhysicalProbeTokenV2Validated(state)
 	dormant, dormantErr := gatewayCurrentDormantExpectationsV2(state)
-	if err != nil || dormantErr != nil || len(dormant) == 0 || ctx.Err() != nil || projection.StateDigest != state.Digest {
+	if err != nil || dormantErr != nil || ctx.Err() != nil || projection.StateDigest != state.Digest {
 		return false
 	}
 	const local = "127.0.0.1"
@@ -161,7 +184,7 @@ func (d gatewayWithdrawalObserver) checkListeners(ctx context.Context, id string
 	for _, appID := range slices.Sorted(maps.Keys(projection.ServingRoutes)) {
 		host := appID + ".rig.localhost"
 		if !exactGatewayV2HostChallenge(ctx, d.hostProbe, local, localPort, host, gatewayV2AppChallenge(token, appID)) ||
-			!responds(local, localPort, host) {
+			(appID != withdrawing && !responds(local, localPort, host)) {
 			return false
 		}
 	}
@@ -174,7 +197,8 @@ func (d gatewayWithdrawalObserver) checkListeners(ctx context.Context, id string
 			return false
 		}
 		if assignment, serving := projection.ServingAssignments[port]; serving {
-			if !present(port, gatewayV2LANAppChallenge(token, port, assignment)) || !responds(lan, port, lan) {
+			if !present(port, gatewayV2LANAppChallenge(token, port, assignment)) ||
+				(assignment.AppID != withdrawing && !responds(lan, port, lan)) {
 				return false
 			}
 		} else if _, reserved := projection.ReservedPorts[port]; !reserved && !empty(lan, port, lan, "/") {
