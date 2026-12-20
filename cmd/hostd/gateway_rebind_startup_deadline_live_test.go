@@ -20,6 +20,7 @@ import (
 	"github.com/hostd/hostd/internal/appaccess"
 	"github.com/hostd/hostd/internal/auth"
 	"github.com/hostd/hostd/internal/database"
+	runtimeprocess "github.com/hostd/hostd/internal/runtime/process"
 )
 
 const (
@@ -91,6 +92,56 @@ func TestLiveHostdRebindControlProcessHelper(t *testing.T) {
 }
 
 func TestLiveHostdRebindChildStartupControls(t *testing.T) {
+	t.Run("emergency withdrawal remains unavailable", func(t *testing.T) {
+		id := strings.Repeat("a", 64)
+		manifest := liveHostdRebindChildManifest{
+			ScenarioID: "emergency-withdrawal-failure", OperationID: "31328cf9-3f71-4c71-90f2-9e560be62452",
+			EmergencyContainerID: id, BoundaryMarker: filepath.Join(t.TempDir(), "boundary.json"),
+		}
+		if !manifest.validEmergencyTarget() {
+			t.Fatal("valid withdrawal target rejected")
+		}
+		for _, invalid := range []liveHostdRebindChildManifest{
+			{ScenarioID: manifest.ScenarioID, EmergencyContainerID: id},
+			{ScenarioID: manifest.ScenarioID, OperationID: manifest.OperationID, EmergencyContainerID: id[:12]},
+			{ScenarioID: manifest.ScenarioID, OperationID: manifest.OperationID, EmergencyContainerID: strings.ToUpper(id)},
+			{ScenarioID: "terminal-replay", OperationID: manifest.OperationID, EmergencyContainerID: id},
+		} {
+			if invalid.validEmergencyTarget() {
+				t.Fatal("invalid withdrawal target accepted")
+			}
+		}
+		runner := &liveHostdRebindRunner{manifest: manifest}
+		// An empty executable guarantees that any fallthrough to ExecRunner fails
+		// validation without ever issuing a real Docker command.
+		run := func(args ...string) string {
+			_, err := runner.Run(context.Background(), runtimeprocess.CommandRequest{Args: args})
+			if err == nil {
+				t.Fatal("unexpected command success")
+			}
+			return err.Error()
+		}
+		stop := func(target string) string { return run("container", "stop", "--time", "10", target) }
+		if stop(id) != "invalid command request" || run("container", "inspect", id) != "test-owned startup observation failure" {
+			t.Fatal("emergency failure armed out of order")
+		}
+		if stop(strings.Repeat("b", 64)) != "invalid command request" ||
+			run("container", "stop", "--time", "10", id, id) != "invalid command request" ||
+			run("container", "inspect", id) != "invalid command request" || liveHostdRebindRegularFileExists(manifest.BoundaryMarker) {
+			t.Fatal("withdrawal fault intercepted an unrelated command")
+		}
+		for attempt := 1; attempt <= 2; attempt++ {
+			if got := stop(id); got != "test-owned emergency withdrawal failure" {
+				t.Fatalf("stop attempt %d escaped the persistent fault: %s", attempt, got)
+			}
+		}
+		var marker liveHostdRebindBoundaryMarker
+		body, err := os.ReadFile(manifest.BoundaryMarker)
+		if err != nil || json.Unmarshal(body, &marker) != nil || marker.OperationID != manifest.OperationID ||
+			marker.Boundary != "emergency_withdrawal_failed" {
+			t.Fatal("missing emergency withdrawal evidence for the exact operation")
+		}
+	})
 	t.Run("readiness budget", func(t *testing.T) {
 		now := time.Date(2026, time.October, 15, 18, 0, 0, 0, time.UTC)
 		lateThirdElapsed := 8*time.Minute + time.Second

@@ -60,18 +60,19 @@ const (
 )
 
 type liveHostdRebindChildManifest struct {
-	DataRoot         string `json:"dataRoot"`
-	Listen           string `json:"listen"`
-	OperationID      string `json:"operationId,omitempty"`
-	BoundaryID       string `json:"boundaryId,omitempty"`
-	ScenarioID       string `json:"scenarioId,omitempty"`
-	ReadyMarker      string `json:"readyMarker"`
-	BoundaryMarker   string `json:"boundaryMarker"`
-	EffectLedger     string `json:"effectLedger"`
-	RequestArm       string `json:"requestArm"`
-	BackgroundLedger string `json:"backgroundLedger"`
-	NetworkLedger    string `json:"networkLedger"`
-	RelayLedger      string `json:"relayLedger"`
+	DataRoot             string `json:"dataRoot"`
+	Listen               string `json:"listen"`
+	OperationID          string `json:"operationId,omitempty"`
+	BoundaryID           string `json:"boundaryId,omitempty"`
+	ScenarioID           string `json:"scenarioId,omitempty"`
+	EmergencyContainerID string `json:"emergencyContainerId,omitempty"`
+	ReadyMarker          string `json:"readyMarker"`
+	BoundaryMarker       string `json:"boundaryMarker"`
+	EffectLedger         string `json:"effectLedger"`
+	RequestArm           string `json:"requestArm"`
+	BackgroundLedger     string `json:"backgroundLedger"`
+	NetworkLedger        string `json:"networkLedger"`
+	RelayLedger          string `json:"relayLedger"`
 }
 
 type liveHostdRebindReadyMarker struct {
@@ -129,11 +130,15 @@ func (r *liveHostdRebindRunner) Run(ctx context.Context,
 			r.emergencyStartupFailure.CompareAndSwap(false, true) {
 			return runtimeprocess.CommandResult{}, errors.New("test-owned startup observation failure")
 		}
-		if r.emergencyStartupFailure.Load() && liveHostdRebindCommandHas(request.Args, "container", "stop") &&
-			r.emergencyWithdrawalFailure.CompareAndSwap(false, true) {
-			_ = liveHostdRebindWriteExclusiveJSON(r.manifest.BoundaryMarker, liveHostdRebindBoundaryMarker{
-				Boundary: "emergency_withdrawal_failed", OperationID: r.manifest.OperationID,
-			})
+		// Recovery can withdraw the selected gateway before the outer startup
+		// failure handler independently tries again. Only the marker is one-shot.
+		if r.emergencyStartupFailure.Load() && len(request.Args) == 5 &&
+			liveHostdRebindCommandHas(request.Args, "container", "stop", "--time", "10", r.manifest.EmergencyContainerID) {
+			if r.emergencyWithdrawalFailure.CompareAndSwap(false, true) {
+				_ = liveHostdRebindWriteExclusiveJSON(r.manifest.BoundaryMarker, liveHostdRebindBoundaryMarker{
+					Boundary: "emergency_withdrawal_failed", OperationID: r.manifest.OperationID,
+				})
+			}
 			return runtimeprocess.CommandResult{}, errors.New("test-owned emergency withdrawal failure")
 		}
 	}
@@ -459,6 +464,9 @@ func liveHostdRebindStartChild(t *testing.T, fixture *liveHostdGatewayRebindFixt
 		NetworkLedger:    filepath.Join(directory, "background-network.log"),
 		RelayLedger:      filepath.Join(directory, "background-relay-accepts.log"),
 	}
+	if scenarioID == "emergency-withdrawal-failure" {
+		manifest.EmergencyContainerID, _ = liveHostdRebindOperationContainer(t, fixture, operationID, "final")
+	}
 	manifestPath := filepath.Join(directory, "manifest.json")
 	if err := liveHostdRebindWritePrivateJSON(manifestPath, manifest); err != nil {
 		t.Fatal(err)
@@ -728,6 +736,14 @@ func liveHostdRebindChildWaited(child *liveHostdRebindChild) bool {
 	}
 }
 
+func (m liveHostdRebindChildManifest) validEmergencyTarget() bool {
+	if m.ScenarioID != "emergency-withdrawal-failure" {
+		return m.EmergencyContainerID == ""
+	}
+	return uuid.Validate(m.OperationID) == nil && liveHostdRebindImmutableDockerID(m.EmergencyContainerID) &&
+		m.EmergencyContainerID == strings.ToLower(m.EmergencyContainerID)
+}
+
 func liveHostdRebindReadChildManifest(path string) (liveHostdRebindChildManifest, error) {
 	var manifest liveHostdRebindChildManifest
 	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Ext(path) != ".json" {
@@ -739,7 +755,7 @@ func liveHostdRebindReadChildManifest(path string) (liveHostdRebindChildManifest
 	}
 	body, err := os.ReadFile(path)
 	if err != nil || len(body) == 0 || len(body) > 8192 || json.Unmarshal(body, &manifest) != nil ||
-		!liveHostdRebindSafeRoot(manifest.DataRoot) || !liveHostdRebindSafeAddress(manifest.Listen) ||
+		!manifest.validEmergencyTarget() || !liveHostdRebindSafeRoot(manifest.DataRoot) || !liveHostdRebindSafeAddress(manifest.Listen) ||
 		!liveHostdRebindSafeMarker(manifest.ReadyMarker, filepath.Dir(path), "ready.json") ||
 		!liveHostdRebindSafeMarker(manifest.BoundaryMarker, filepath.Dir(path), "boundary.json") ||
 		!liveHostdRebindSafeMarker(manifest.EffectLedger, filepath.Dir(path), "effects.log") ||
