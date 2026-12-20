@@ -1089,9 +1089,36 @@ func assertResolutionFailsClosed(t *testing.T, fixture *operationFixture) {
 
 func newOperationFixture(t *testing.T, componentCount int) *operationFixture {
 	t.Helper()
+	f := newHistoricalOperationFixture(t, componentCount)
+	db := f.db
+	if err := database.Migrate(db); err != nil {
+		t.Fatalf("upgrade lifecycle serving history: %v", err)
+	}
+	var activationReceipts, receiptHeads, retained int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM generated_route_activations`).Scan(&activationReceipts); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM generated_runtime_active_heads WHERE activation_receipt_id IS NOT NULL`).Scan(&receiptHeads); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM generated_runtime_active_heads h
+		JOIN generated_runtime_deployments d ON d.deployment_id=h.deployment_id AND d.app_id=h.app_id
+		JOIN generated_runtime_components c ON c.deployment_id=d.deployment_id AND c.slot=h.slot
+		WHERE h.app_id=? AND h.deployment_id=? AND h.release_id=? AND h.slot='blue' AND h.generation=1
+		AND h.activation_receipt_id IS NULL AND d.phase='succeeded' AND c.state='active'`, f.appID, f.pins.DeploymentID, f.pins.ReleaseID).Scan(&retained); err != nil {
+		t.Fatal(err)
+	}
+	if activationReceipts != 0 || receiptHeads != 0 || retained != len(f.pins.Components) {
+		t.Fatalf("historical upgrade changed retained serving state: receipts=%d heads=%d components=%d want=%d", activationReceipts, receiptHeads, retained, len(f.pins.Components))
+	}
+	return f
+}
+
+func newHistoricalOperationFixture(t *testing.T, componentCount int) *operationFixture {
+	t.Helper()
 	dataRoot := filepath.Join(t.TempDir(), "state")
 	// The retained baseline predates receipt-bound route activation. Build it
-	// under schema041, then upgrade before any lifecycle operation under test.
+	// under schema 041 so tests can exercise both sides of a migration.
 	db := openHistoricalOperationDatabase(t, dataRoot)
 	f := &operationFixture{db: db, repo: New(db), jobs: jobs.New(db), dataRoot: dataRoot, appID: uuid.NewString(), actorID: uuid.NewString()}
 	planID, releaseID, deploymentID, deployJobID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
@@ -1188,26 +1215,6 @@ func newOperationFixture(t *testing.T, componentCount int) *operationFixture {
 	if _, err := db.Exec(`UPDATE jobs SET status='succeeded',phase='succeeded' WHERE id=?`, deployJobID); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.Migrate(db); err != nil {
-		t.Fatalf("upgrade lifecycle serving history: %v", err)
-	}
-	var activationReceipts, receiptHeads, retained int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM generated_route_activations`).Scan(&activationReceipts); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM generated_runtime_active_heads WHERE activation_receipt_id IS NOT NULL`).Scan(&receiptHeads); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM generated_runtime_active_heads h
-		JOIN generated_runtime_deployments d ON d.deployment_id=h.deployment_id AND d.app_id=h.app_id
-		JOIN generated_runtime_components c ON c.deployment_id=d.deployment_id AND c.slot=h.slot
-		WHERE h.app_id=? AND h.deployment_id=? AND h.release_id=? AND h.slot='blue' AND h.generation=1
-		AND h.activation_receipt_id IS NULL AND d.phase='succeeded' AND c.state='active'`, f.appID, deploymentID, releaseID).Scan(&retained); err != nil {
-		t.Fatal(err)
-	}
-	if activationReceipts != 0 || receiptHeads != 0 || retained != len(names) {
-		t.Fatalf("historical upgrade changed retained serving state: receipts=%d heads=%d components=%d want=%d", activationReceipts, receiptHeads, retained, len(names))
-	}
 	f.pins = GeneratedLifecyclePinsV1{Version: 1, DeploymentID: deploymentID, ReleaseID: releaseID, Slot: "blue", ActiveGeneration: 1,
 		PlanRevision: RevisionRef{ID: planID, Number: 1}, Configuration: ConfigurationRef{FormatVersion: 0, PlanRevision: RevisionRef{ID: planID, Number: 1}, RuntimeComponents: names},
 		BaselineDisposition: BaselineRunning, Components: components, Route: AppRouteAnchorV1{SelectedLineageKind: "gateway_rebind", SelectedLineageGeneration: 1,
@@ -1292,7 +1299,7 @@ func fmtName(name string, components int) string {
 }
 
 // These SQL/history fixtures describe serving state written before migration
-// 042 introduced receipt-bound activation. Build the real 001–041 schema once,
+// 042 introduced receipt-bound activation. Build the real 001Ã¢â‚¬â€œ041 schema once,
 // copy only that empty schema per test, and migrate each populated history before
 // exercising current behavior. Never downgrade a current database or remove its
 // activation guards to construct a positive fixture.
