@@ -425,6 +425,68 @@ outside this evidence. Keep public actions disabled. Rollback must preserve
 the pending intent, protected route and receipt history. Never restore a
 serving projection solely because the SQL acknowledgment is missing.
 
+### Recording component stops after withdrawal
+
+On the generated runtime, `RetainStopRoster` fills all missing stop intents
+in one guarded transaction after the withdrawal receipt. A worker cannot
+stop one member while a sibling is still missing an intent. Previously
+retained intents and receipts keep their original identities and writers.
+
+A stopped baseline permits inspection only. If a stopped target is now
+running, do not issue a command or produce proof. On a running baseline
+the adapter checks the full physical roster and validates the current
+deployment, worker, operation and pending intent at the command boundary.
+After the stop, recheck all components and authority before returning proof.
+A missing or uncertain container or a running sibling with a stop receipt
+prevents advancement. Never remove a retained container during recovery.
+
+`ReconcileStopped` makes two independent observations of the same pinned
+roster. It never sends a stop. A stable running command target remains
+pending. Record only freshly observed stopped members in one short writer
+transaction after rechecking authority. A changed attempt, incomplete set
+or invalid next boundary aborts the batch. Stop advances to the completion
+boundary. Restart from running advances to a complete set of start requests.
+Reaching either boundary does not finish the job or publish traffic.
+
+On 20 December 2026 the old adapter issued one simulated stop for a
+drifted observation-only target. The regression now requires zero stop
+commands for that intent and verifies an exact stopped proof. Tests also
+interrupted a two-component restart between the physical stop and receipt,
+changed the worker attempt, verified single delivery for both components,
+and refused drift of a previously receipted sibling. Loss of the active
+deployment before a command prevented it. Loss after the command prevented
+proof and receipt. A changed attempt on the second insert rolled back
+both intents or both receipts in the respective transaction tests.
+
+At `ebb9efa` the full package passed 53 cases on Windows and Linux. The
+same 40 focused cases passed on Windows and in three disjoint Linux race
+runs. The runs used Go 1.26.7 and compared discovered and passed names.
+An earlier temporary source directory was reused in error and its Linux
+results were discarded. Each replacement directory matched all 1,684
+files of the tested Git tree. The full package command and race selectors
+were
+
+```sh
+go test -count=1 -json -timeout=12m ./internal/generatedlifecycle
+go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle -run '^Test(WorkerStop|RetainedAdapterObservationOnlyStop|RetainedAdapterStopUsesCurrentRepositoryAuthorityAndNeverRemoves|RetainedAdapterPostEffectRefusalsReturnNoProofOrSecondCommand)'
+go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle -run '^Test(WorkerRecoversRunningStarts|WorkerRunningStart|WorkerStartRoster)'
+go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle -run '^TestWorkerWithdrawalReceipt'
+```
+
+A separate Windows compatibility test composed the stop, start and health
+workers with a synthetic V2 withdrawal observation in a temporary Go overlay.
+After a lost stop acknowledgment and an interrupted start receipt, the third
+worker attempt reached the publication boundary. SQLite held six intents
+and six receipts. The API and web slots each stopped and started once. This
+test used one process and a simulated runtime. It did not publish traffic.
+
+The adapter depends on an outer worker holding effects exclusion. It has no
+production dispatcher here. A controller resuming an operation must freshly
+verify the withdrawn gateway before issuing component effects. The durable
+withdrawal receipt alone cannot prove current traffic absence. Tests used
+simulated Docker commands. Keep the public controls disabled pending real
+container, traffic, restart and application-owned database acceptance.
+
 ### Ordinary deployment binding storage
 
 Each ordinary deployment needs an immutable binding to its accepted desired

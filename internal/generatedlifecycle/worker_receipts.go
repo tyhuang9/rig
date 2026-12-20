@@ -57,13 +57,17 @@ func (r *Retained) enterControllerScope(ctx context.Context) (func(), error) {
 }
 
 func (r *Retained) readStartProgress(ctx context.Context, claim applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error) {
+	return r.readComponentProgress(ctx, claim, applifecycle.BoundaryStart)
+}
+
+func (r *Retained) readComponentProgress(ctx context.Context, claim applifecycle.WorkerClaim, boundary applifecycle.Boundary) (applifecycle.WorkerProgress, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return applifecycle.WorkerProgress{}, err
 	}
 	defer tx.Rollback()
 	progress, err := r.repository.GuardedWorkerProgressTx(ctx, tx, claim)
-	if err != nil || progress.Boundary != applifecycle.BoundaryStart || len(progress.Missing) != 0 || len(progress.Pending) == 0 {
+	if err != nil || progress.Boundary != boundary || len(progress.Missing) != 0 || len(progress.Pending) == 0 {
 		return applifecycle.WorkerProgress{}, retainedAuthorityError(err)
 	}
 	return progress, tx.Commit()
@@ -97,6 +101,16 @@ func (r *Retained) observeRunningStarts(ctx context.Context, set *StartSet, befo
 }
 
 func (r *Retained) commitRunningStarts(ctx context.Context, claim applifecycle.WorkerClaim, before applifecycle.WorkerProgress, proofs []applifecycle.EffectProofV1) error {
+	if before.Boundary != applifecycle.BoundaryStart {
+		return ErrRetainedAuthority
+	}
+	return r.commitComponentReceipts(ctx, claim, before, proofs)
+}
+
+func (r *Retained) commitComponentReceipts(ctx context.Context, claim applifecycle.WorkerClaim, before applifecycle.WorkerProgress, proofs []applifecycle.EffectProofV1) error {
+	if before.Boundary != applifecycle.BoundaryStart && before.Boundary != applifecycle.BoundaryStop {
+		return ErrRetainedAuthority
+	}
 	// Recheck the exact controller and scope after inspection. A concurrent
 	// close can prevent new admissions while the outer lease is still pinned.
 	leave, err := r.enterControllerScope(ctx)
@@ -117,7 +131,7 @@ func (r *Retained) commitRunningStarts(ctx context.Context, claim applifecycle.W
 		}
 	}
 	current, err := r.repository.GuardedWorkerProgressTx(ctx, tx, claim)
-	if err != nil || current.Boundary != applifecycle.BoundaryStart || len(current.Missing) != 0 ||
+	if err != nil || current.Boundary != before.Boundary || len(current.Missing) != 0 ||
 		!sameOperation(before.Operation, current.Operation) || !slices.Equal(before.Pending, current.Pending) {
 		return retainedAuthorityError(err)
 	}
@@ -144,11 +158,18 @@ func (r *Retained) commitRunningStarts(ctx context.Context, claim applifecycle.W
 		return retainedAuthorityError(err)
 	}
 	if len(remaining) == 0 {
-		if after.Boundary != applifecycle.BoundaryHealth || len(after.Missing) != 1 {
+		next, count := applifecycle.BoundaryHealth, 1
+		if before.Boundary == applifecycle.BoundaryStop {
+			next = applifecycle.BoundaryComplete
+			if before.Operation.Action == applifecycle.Restart {
+				next, count = applifecycle.BoundaryStart, len(before.Operation.Pins.Components)
+			}
+		}
+		if after.Boundary != next || len(after.Missing) != count {
 			return ErrRetainedAuthority
 		}
 	} else {
-		if after.Boundary != applifecycle.BoundaryStart || len(after.Missing) != 0 {
+		if after.Boundary != before.Boundary || len(after.Missing) != 0 {
 			return ErrRetainedAuthority
 		}
 		for _, intent := range after.Pending {

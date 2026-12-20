@@ -19,6 +19,14 @@ func (r *Repository) RetainStartRoster(ctx context.Context, claim WorkerClaim) e
 	return err
 }
 
+// RetainStopRoster atomically retains every missing component stop after a
+// proven withdrawal. Already receipted or pending members keep their history.
+// An observation-only stop never grants permission to stop a running target.
+func (r *Repository) RetainStopRoster(ctx context.Context, claim WorkerClaim) error {
+	_, err := r.retainWorkerBoundary(ctx, claim, BoundaryStop, AppRouteAnchor{})
+	return err
+}
+
 // RetainWithdrawal records the current worker's sole withdrawal intent after
 // the gateway has matched the selected route. No physical effect, observation
 // or permission to issue a command is implied by a new or replayed intent.
@@ -87,7 +95,7 @@ func (r *Repository) retainWorkerBoundary(ctx context.Context, claim WorkerClaim
 	if err != nil {
 		return WorkerProgress{}, err
 	}
-	if (boundary != BoundaryStart && boundary != BoundaryWithdraw) || progress.Boundary != boundary {
+	if (boundary != BoundaryStart && boundary != BoundaryStop && boundary != BoundaryWithdraw) || progress.Boundary != boundary {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
 	if boundary == BoundaryWithdraw && (progress.Operation.Pins.Route != anchor ||

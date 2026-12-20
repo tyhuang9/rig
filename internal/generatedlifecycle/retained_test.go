@@ -111,6 +111,30 @@ func TestRetainedAdapterStopUsesCurrentRepositoryAuthorityAndNeverRemoves(t *tes
 	}
 }
 
+func TestRetainedAdapterObservationOnlyStop(t *testing.T) {
+	f := newRetainedAdapterFixture(t, 1, applifecycle.Stop, applifecycle.BaselineStopped)
+	writeAdapterEffect(t, f, applifecycle.BoundaryWithdraw, "", applifecycle.EffectObservationOnly, applifecycle.OutcomeRoutesAbsent)
+	component := f.operation.Pins.Components[0].Name
+	beginAdapterEffect(t, f, applifecycle.BoundaryStop, component, applifecycle.EffectObservationOnly)
+	for _, status := range []string{"running", "restarting", "exited"} {
+		f.setAll(status)
+		proof, err := f.adapter.Stop(f.ctx, f.claim, component, time.Second)
+		if n := f.runner.count("container stop"); n != 0 || f.runner.hasDestructive() {
+			t.Fatalf("observation-only stop issued %d stop commands for %s", n, status)
+		}
+		if status != "exited" {
+			if err == nil || proof != (applifecycle.EffectProofV1{}) {
+				t.Fatalf("observation accepted %s state", status)
+			}
+			continue
+		}
+		if err != nil || proof.Outcome != applifecycle.OutcomeContainerStopped || proof.ComponentName != component {
+			t.Fatalf("observation of exited container = %#v, %v", proof, err)
+		}
+		observeAdapterProof(t, f, proof)
+	}
+}
+
 func TestRetainedAdapterUnknownComponentBlocksOtherReservedStart(t *testing.T) {
 	fixture := newRetainedAdapterFixture(t, 2, applifecycle.Start, applifecycle.BaselineStopped)
 	fixture.setAll("exited")
