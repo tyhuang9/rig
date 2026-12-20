@@ -2107,8 +2107,7 @@ func controllerJourneyPausedComponentRosterMatches(expected, observed []controll
 	for _, component := range expected {
 		if component.ContainerID == "" || component.Name == "" || component.AppID == "" || component.DeploymentID == "" ||
 			component.ReleaseID == "" || component.PlanID == "" || component.ArtifactID == "" || component.Slot == "" ||
-			component.ReceiptID == "" || (component.Component != "api" && component.Component != "frontend") ||
-			(component.Role != "service" && component.Role != "static") {
+			component.ReceiptID == "" || !controllerJourneyPausedRoleMatches(component.Component, component.Role) {
 			return false
 		}
 		if _, duplicate := want[component.ContainerID]; duplicate {
@@ -2664,18 +2663,22 @@ func controllerJourneyReadCandidateIntentIdentities(t *testing.T, ctx context.Co
 	return result
 }
 
+func controllerJourneyPausedRoleMatches(component, role string) bool {
+	return component == "api" && role == "server" || component == "frontend" && role == "static"
+}
+
 func controllerJourneyPausedComponentRoster(t *testing.T, appID string, plan apicontract.DeploymentPlanRevision,
 	previous, candidate generatedruntimestate.Deployment, intents []controllerJourneyCandidateIntentIdentity,
 ) []controllerJourneyPausedComponentIdentity {
 	t.Helper()
 	roles := make(map[string]string, len(plan.Components))
 	for _, component := range plan.Components {
-		if component.Name == "" || (component.Role != "service" && component.Role != "static") || roles[component.Name] != "" {
+		if !controllerJourneyPausedRoleMatches(component.Name, component.Role) || roles[component.Name] != "" {
 			t.Fatal("accepted plan has no exact paused route component roles")
 		}
 		roles[component.Name] = component.Role
 	}
-	if len(roles) != 2 || roles["api"] != "service" || roles["frontend"] != "static" {
+	if len(roles) != 2 {
 		t.Fatal("accepted plan does not describe the exact paused route roster")
 	}
 	receipts := make(map[string]string, len(intents))
@@ -2947,9 +2950,27 @@ func TestControllerJourneyAppProbeAttestationBoundaries(t *testing.T) {
 
 func TestControllerJourneyGatewayReadinessPauseBoundaryControls(t *testing.T) {
 	boundary, expected, probe := controllerJourneyGatewayReadinessPauseControlFixture()
+	plan := apicontract.DeploymentPlanRevision{Components: []apicontract.DeploymentPlanComponent{
+		{Name: "api", Role: "server"}, {Name: "frontend", Role: "static"},
+	}}
+	fromPlan := controllerJourneyPausedComponentRoster(t, boundary.AppID, plan,
+		boundary.Previous, boundary.Candidate, boundary.Intents)
 	if !controllerJourneyGatewayPauseBoundaryMatches(boundary) ||
-		!controllerJourneyPausedComponentRosterMatches(expected, append([]controllerJourneyPausedComponentIdentity(nil), expected...), probe, boundary.Candidate.DeploymentID) {
+		!controllerJourneyPausedComponentRosterMatches(fromPlan, expected, probe, boundary.Candidate.DeploymentID) {
 		t.Fatal("exact helper-level gateway readiness pause boundary was refused")
+	}
+	for _, invalidRole := range []string{"service", "static"} {
+		t.Run("reject API role "+invalidRole, func(t *testing.T) {
+			crossed := append([]controllerJourneyPausedComponentIdentity(nil), fromPlan...)
+			for i := range crossed {
+				if crossed[i].Component == "api" {
+					crossed[i].Role = invalidRole
+				}
+			}
+			if controllerJourneyPausedComponentRosterMatches(crossed, crossed, probe, boundary.Candidate.DeploymentID) {
+				t.Fatal("paused roster accepted an invalid API role even when both rosters agreed")
+			}
+		})
 	}
 	for _, test := range []struct {
 		name   string
@@ -3055,7 +3076,7 @@ func controllerJourneyGatewayReadinessPauseControlFixture() (controllerJourneyGa
 		Previous: previous, Candidate: candidate, HeadBefore: head, HeadAfter: head,
 		ProtectedBefore: controllerProcessKillRouteState{Version: 1, Active: map[string]controllerProcessKillRouteRecord{
 			appID: {Slot: generatedruntime.SlotBlue, Endpoints: []generatedruntime.RouteEndpoint{
-				endpoint("api", "service", "previous-api-container", 3000), endpoint("frontend", "static", "previous-frontend-container", 8080),
+				endpoint("api", "server", "previous-api-container", 3000), endpoint("frontend", "static", "previous-frontend-container", 8080),
 			}},
 		}},
 		History: controllerProcessKillRouteHistoryCounts{predecessorHeadReceipts: 1}, Intents: intents,
@@ -3063,7 +3084,7 @@ func controllerJourneyGatewayReadinessPauseControlFixture() (controllerJourneyGa
 	boundary.Protected = controllerProcessKillRouteState{Version: boundary.ProtectedBefore.Version, Active: map[string]controllerProcessKillRouteRecord{
 		appID: {Slot: boundary.ProtectedBefore.Active[appID].Slot, Endpoints: append([]generatedruntime.RouteEndpoint(nil), boundary.ProtectedBefore.Active[appID].Endpoints...)},
 	}}
-	role := map[string]string{"api": "service", "frontend": "static"}
+	role := map[string]string{"api": "server", "frontend": "static"}
 	receipt := make(map[string]string, len(intents))
 	for _, intent := range intents {
 		receipt[intent.DeploymentID+"\x00"+intent.Component] = intent.ReceiptID
