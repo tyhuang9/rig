@@ -13,6 +13,8 @@ suite="$1"
 module='github.com/hostd/hostd'
 ingress_package="$module/internal/generatedingress"
 controller_package="$module/internal/controller"
+database_package="$module/internal/database"
+database_generated_pattern='^TestGenerated'
 jobs_package="$module/internal/jobs"
 deploymentexecution_package="$module/internal/deploymentexecution"
 generatedruntime_package="$module/internal/generatedruntime"
@@ -33,7 +35,7 @@ heavy_packages=(
   "$module/cmd/hostd"
   "$module/internal/appaccess"
   "$module/internal/appconfig"
-  "$module/internal/database"
+  "$database_package"
   "$module/internal/generatedrecovery"
   "$jobs_package"
 )
@@ -102,8 +104,13 @@ case "$suite" in
   appconfig)
     packages=("$module/internal/appconfig")
     ;;
-  database)
-    packages=("$module/internal/database")
+  database-generated)
+    packages=("$database_package")
+    filters=(-run "$database_generated_pattern")
+    ;;
+  database-remainder)
+    packages=("$database_package")
+    filters=(-skip "$database_generated_pattern")
     ;;
   generatedrecovery)
     packages=("$module/internal/generatedrecovery")
