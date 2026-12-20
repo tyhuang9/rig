@@ -15,36 +15,90 @@ import (
 // reservation, command, or receipt is implied by success. A retry must still
 // inspect the entire roster through PendingRuntimeStarts and the runtime.
 func (r *Repository) RetainStartRoster(ctx context.Context, claim WorkerClaim) error {
+	_, err := r.retainWorkerBoundary(ctx, claim, BoundaryStart, AppRouteAnchor{})
+	return err
+}
+
+// RetainWithdrawal records the current worker's sole withdrawal intent after
+// the gateway has matched the selected route. No physical effect, observation
+// or permission to issue a command is implied by a new or replayed intent.
+func (r *Repository) RetainWithdrawal(ctx context.Context, claim WorkerClaim, anchor AppRouteAnchor) (WorkerProgress, error) {
+	if anchor.Version != RouteAnchorVersionV2 || !anchor.valid() {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	return r.retainWorkerBoundary(ctx, claim, BoundaryWithdraw, anchor)
+}
+
+// ReadWithdrawalProgress checks the worker, controller ownership, rebind
+// fence and unresolved starts in one short transaction. The gateway repeats
+// it after preparing a proposal. Neither snapshot is an effect permit.
+func (r *Repository) ReadWithdrawalProgress(ctx context.Context, claim WorkerClaim) (WorkerProgress, error) {
+	leave, err := r.enterWorkerScope(ctx, claim)
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	defer leave()
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	defer tx.Rollback()
+	progress, err := r.GuardedWorkerProgressTx(ctx, tx, claim)
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	if progress.Boundary != BoundaryWithdraw || progress.Operation.Pins.Route.Version != RouteAnchorVersionV2 {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	if err := tx.Commit(); err != nil {
+		return WorkerProgress{}, err
+	}
+	return progress, nil
+}
+
+func (r *Repository) enterWorkerScope(ctx context.Context, claim WorkerClaim) (func(), error) {
 	if r == nil || r.db == nil || ctx == nil || claim.JobID() == "" || claim.Attempt() < 1 {
-		return ErrEffectNotAuthorized
+		return nil, ErrEffectNotAuthorized
 	}
 	working, err := database.GeneratedDomainEffectsDirectory(ctx, r.db)
 	if err != nil {
-		return errors.Join(ErrEffectNotAuthorized, err)
+		return nil, errors.Join(ErrEffectNotAuthorized, err)
 	}
 	leave, err := deploymenteffects.EnterScope(ctx, working)
 	if err != nil {
-		return errors.Join(ErrEffectNotAuthorized, err)
+		return nil, errors.Join(ErrEffectNotAuthorized, err)
+	}
+	return leave, nil
+}
+
+func (r *Repository) retainWorkerBoundary(ctx context.Context, claim WorkerClaim, boundary Boundary, anchor AppRouteAnchor) (WorkerProgress, error) {
+	leave, err := r.enterWorkerScope(ctx, claim)
+	if err != nil {
+		return WorkerProgress{}, err
 	}
 	defer leave()
 
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return WorkerProgress{}, err
 	}
 	defer tx.Rollback()
 	progress, err := r.GuardedWorkerProgressTx(ctx, tx, claim)
 	if err != nil {
-		return err
+		return WorkerProgress{}, err
 	}
-	if progress.Boundary != BoundaryStart {
-		return ErrEffectNotAuthorized
+	if (boundary != BoundaryStart && boundary != BoundaryWithdraw) || progress.Boundary != boundary {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	if boundary == BoundaryWithdraw && (progress.Operation.Pins.Route != anchor ||
+		len(progress.Missing)+len(progress.Pending) != 1) {
+		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
 	for _, request := range progress.Missing {
 		if _, created, err := r.BeginBoundaryTx(ctx, tx, claim, progress.Operation, request); err != nil {
-			return err
+			return WorkerProgress{}, err
 		} else if !created {
-			return ErrEffectConflict
+			return WorkerProgress{}, ErrEffectConflict
 		}
 	}
 	if len(progress.Missing) != 0 {
@@ -52,18 +106,27 @@ func (r *Repository) RetainStartRoster(ctx context.Context, claim WorkerClaim) e
 		// when a storage hook reports a successful INSERT.
 		current, err := r.GuardedWorkerProgressTx(ctx, tx, claim)
 		if err != nil {
-			return err
+			return WorkerProgress{}, err
 		}
-		if current.Boundary != BoundaryStart || len(current.Missing) != 0 ||
+		if current.Boundary != boundary || len(current.Missing) != 0 ||
 			len(current.Pending) != len(progress.Missing)+len(progress.Pending) ||
 			current.Operation.PinsDigest != progress.Operation.PinsDigest {
-			return ErrInvalidEffect
+			return WorkerProgress{}, ErrInvalidEffect
+		}
+		progress = current
+	}
+	if boundary == BoundaryWithdraw {
+		if _, err := progress.PendingWithdrawal(); err != nil {
+			return WorkerProgress{}, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return WorkerProgress{}, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return WorkerProgress{}, err
+	}
+	return progress, nil
 }
 
 // GuardedWorkerProgressTx checks the worker's full history and controller-wide

@@ -220,6 +220,42 @@ Docker traffic withdrawal or restoration. Keep the reader disconnected on
 rollback and preserve both migrations and operation history. Older binaries
 cannot consume new V2 evidence.
 
+### Withdrawal intent and proposed gateway state
+
+For a generated operation with a V2 route anchor the worker can now retain
+a single withdrawal intent. The private gateway adapter checks the selected
+route before the short journal transaction, then reads protected state and
+guarded worker progress again. The worker must hold the controller's live
+effects scope and the gateway locks. A stale attempt, cancellation, active
+rebind, foreign unresolved start, changed head or mismatched target blocks
+preparation. A failure after commit leaves the intent pending.
+
+For a running Stop or Restart the proposal makes only the target dormant.
+Stop records stopped intent. Restart retains running intent through withdrawal.
+Both keep the container endpoints, network ownership, LAN binding and port
+reservation. From a stopped baseline withdrawal is observation only and the
+proposed record stays byte-identical. The adapter renders and discards the
+proposed Caddy configuration without installing it. It issues no command,
+writes no protected state, and records no physical receipt.
+
+**Local verification on 20 December 2026** used Go 1.26.7. At `e3043d4`,
+300 Windows and 87 Linux race cases passed, including subtests. The two
+additional checks at `b8f0285` passed on Windows and Linux with the race
+detector. To repeat those on Linux run
+
+```sh
+go test -race -count=1 -timeout=10m ./internal/generatedingress -run '^Test(GatewayCurrentLifecycleWithdrawalSQLiteRecovery|GeneratedRoutePredecessorSecondActivationCommitsExactRosters)$'
+```
+
+The integration fixture uses a retained generated deployment, LAN approval,
+protected upgrade and actual controller SQLite journal. After reopening the
+database and advancing the attempt, it rejects the stale claim and reproduces
+the original plan with exactly one intent, no receipts and unchanged protected
+state. It uses a simulated container runner and keeps the process and owner
+lease alive. Physical withdrawal, interrupted gateway writes, process recovery
+and restoration remain unverified. Keep public actions disabled and preserve
+pending intents for recovery.
+
 ### Ordinary deployment binding storage
 
 Each ordinary deployment needs an immutable binding to its accepted desired

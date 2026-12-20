@@ -20,6 +20,28 @@ type WorkerProgress struct {
 	Complete  bool
 }
 
+// PendingWithdrawal validates the immutable operation and request carried by
+// a snapshot. It does not check that the worker still owns the current attempt.
+func (p WorkerProgress) PendingWithdrawal() (Intent, error) {
+	op := p.Operation
+	if p.Complete || p.Boundary != BoundaryWithdraw || len(p.Missing) != 0 || len(p.Pending) != 1 ||
+		op.ExpectedRevision < 0 || op.DesiredRevision != op.ExpectedRevision+1 || op.Pins.Route.Version != RouteAnchorVersionV2 {
+		return Intent{}, ErrInvalidEffect
+	}
+	intent := p.Pending[0]
+	spec, ok := effectSpecFor(op, EffectKey{Boundary: BoundaryWithdraw})
+	if !ok || intent.WriterAttempt < 1 || validateIntentForOperation(op, intent, spec) != nil {
+		return Intent{}, ErrInvalidEffect
+	}
+	if _, digest, err := canonicalPins(op.Pins); err != nil || digest != op.PinsDigest {
+		return Intent{}, ErrInvalidPins
+	}
+	if _, digest, err := canonicalEffectRequest(intent.Request); err != nil || digest != intent.RequestDigest {
+		return Intent{}, ErrInvalidEffect
+	}
+	return intent, nil
+}
+
 // ReadWorkerProgress recovers a running worker's next boundary without
 // changing history. Physical observations and fresh authorization under
 // effects exclusion are still required before every effect.

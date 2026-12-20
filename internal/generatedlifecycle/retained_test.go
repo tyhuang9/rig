@@ -284,6 +284,17 @@ type retainedAdapterFixture struct {
 
 func newRetainedAdapterFixture(t *testing.T, componentCount int, action applifecycle.Action, baseline applifecycle.BaselineDisposition) *retainedAdapterFixture {
 	t.Helper()
+	return newRetainedAdapterFixtureWithRoute(t, componentCount, action, baseline, applifecycle.AppRouteAnchorV1{
+		SelectedLineageKind: "gateway_rebind", SelectedLineageGeneration: 1,
+		SelectedLineageOperationID: uuid.NewString(), SelectedLineageTerminalDigest: strings.Repeat("f", 64),
+		ProtectedFormatVersion: 2, TargetRecordDigest: strings.Repeat("a", 64),
+	})
+}
+
+func newRetainedAdapterFixtureWithRoute(t *testing.T, componentCount int, action applifecycle.Action,
+	baseline applifecycle.BaselineDisposition, route applifecycle.AppRouteAnchor,
+) *retainedAdapterFixture {
+	t.Helper()
 	root := generateddomain.NewRetainedRoot(t)
 	directories, err := runtimedocker.PrepareControllerDirectories(root)
 	if err != nil {
@@ -565,9 +576,7 @@ func newRetainedAdapterFixture(t *testing.T, componentCount int, action applifec
 		Configuration: applifecycle.ConfigurationRef{RevisionID: configurationRevision.RevisionID, RevisionNumber: configurationRevision.RevisionNumber,
 			FormatVersion: 2, PlanRevision: applifecycle.RevisionRef{ID: plan.ID, Number: plan.RevisionNumber}, RuntimeComponents: names},
 		BaselineDisposition: baseline, Components: components,
-		Route: applifecycle.AppRouteAnchorV1{SelectedLineageKind: "gateway_rebind", SelectedLineageGeneration: 1,
-			SelectedLineageOperationID: uuid.NewString(), SelectedLineageTerminalDigest: strings.Repeat("f", 64),
-			ProtectedFormatVersion: 2, TargetRecordDigest: strings.Repeat("a", 64)},
+		Route: route,
 	}
 	accepted, err := repo.Accept(ctx, service, applifecycle.LifecycleRequest{
 		ApplicationID: appID, ActorID: actorID, IdempotencyKey: "retained-adapter", Action: action,
