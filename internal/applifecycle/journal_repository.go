@@ -420,9 +420,30 @@ func (r *Repository) completedOperation(ctx context.Context, operation Operation
 }
 
 func completedOperationQuery(ctx context.Context, query lifecycleQuery, operation Operation) (bool, error) {
-	specs, err := effectSpecs(operation)
+	effects, err := operationJournalQuery(ctx, query, operation)
 	if err != nil {
 		return false, err
+	}
+	for _, effect := range effects {
+		if effect.receipt == nil {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+type journalEffect struct {
+	spec    effectSpec
+	intent  *Intent
+	receipt *Receipt
+}
+
+// Return one entry per required key, in operation order. Validate every
+// retained record before returning any partial progress to the caller.
+func operationJournalQuery(ctx context.Context, query lifecycleQuery, operation Operation) ([]journalEffect, error) {
+	specs, err := effectSpecs(operation)
+	if err != nil {
+		return nil, err
 	}
 	type retainedEffect struct {
 		hasIntent  bool
@@ -435,74 +456,76 @@ func completedOperationQuery(ctx context.Context, query lifecycleQuery, operatio
 		SELECT boundary,component_name,'receipt'
 		FROM application_lifecycle_effect_receipts WHERE job_id=?`, operation.JobID, operation.JobID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	for rows.Next() {
 		var boundary, component, kind string
 		if err := rows.Scan(&boundary, &component, &kind); err != nil {
 			_ = rows.Close()
-			return false, err
+			return nil, err
 		}
 		key := EffectKey{Boundary: Boundary(boundary), ComponentName: component}
 		if _, expected := effectSpecFor(operation, key); !expected {
 			_ = rows.Close()
-			return false, ErrInvalidEffect
+			return nil, ErrInvalidEffect
 		}
 		state := retained[key]
 		switch kind {
 		case "intent":
 			if state.hasIntent {
 				_ = rows.Close()
-				return false, ErrInvalidEffect
+				return nil, ErrInvalidEffect
 			}
 			state.hasIntent = true
 		case "receipt":
 			if state.hasReceipt {
 				_ = rows.Close()
-				return false, ErrInvalidEffect
+				return nil, ErrInvalidEffect
 			}
 			state.hasReceipt = true
 		default:
 			_ = rows.Close()
-			return false, ErrInvalidEffect
+			return nil, ErrInvalidEffect
 		}
 		retained[key] = state
 	}
 	rowsErr := rows.Err()
 	_ = rows.Close()
 	if rowsErr != nil {
-		return false, rowsErr
+		return nil, rowsErr
 	}
-	complete := true
+	effects := make([]journalEffect, 0, len(specs))
 	for _, spec := range specs {
+		effects = append(effects, journalEffect{spec: spec})
+		effect := &effects[len(effects)-1]
 		state := retained[spec.key]
 		if state.hasReceipt && !state.hasIntent {
-			return false, ErrInvalidEffect
+			return nil, ErrInvalidEffect
 		}
 		if !state.hasIntent {
-			complete = false
 			continue
 		}
 		intent, loadErr := intentByKey(ctx, query, operation.JobID, spec.key.Boundary, spec.key.ComponentName)
 		if loadErr != nil {
-			return false, loadErr
+			return nil, loadErr
 		}
 		if err := validateIntentForOperation(operation, intent, spec); err != nil {
-			return false, err
+			return nil, err
 		}
+		effect.intent = &intent
 		if !state.hasReceipt {
-			complete = false
 			continue
 		}
 		receipt, loadErr := receiptByKey(ctx, query, operation.JobID, spec.key.Boundary, spec.key.ComponentName)
 		if loadErr != nil {
-			return false, loadErr
+			return nil, loadErr
 		}
 		if err := validateReceiptForIntent(operation, intent, receipt, spec); err != nil {
-			return false, err
+			return nil, err
 		}
+		effect.receipt = &receipt
 	}
-	return complete, nil
+	return effects, nil
 }
 
 func (r *Repository) anyUnresolvedOperation(ctx context.Context, applicationID string) (bool, error) {
