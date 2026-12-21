@@ -36,6 +36,9 @@ type gatewayRebindCompositionRunner struct {
 	currentNext      []byte
 	currentRestart   []byte
 	currentAutosave  []byte
+	// Only the lifecycle publication fixture enables direct probes to
+	// exact retained endpoints before their routes are made live.
+	publicationEndpoints map[generatedroute.RouteEndpoint]bool
 }
 
 func TestGatewayRebindSupportedConstructorInstallsConcreteDrivers(t *testing.T) {
@@ -612,7 +615,8 @@ func gatewayRebindCompositionCurrentEndpointHeadURL(args []string) string {
 // currentEndpointHead models one observable transport check without becoming a
 // general curl interpreter. Its target must remain an exact, uniquely retained
 // running endpoint reachable through an attached application network and an
-// upstream that the current live Caddy configuration actually addresses.
+// upstream that the current live Caddy configuration actually addresses,
+// except for explicitly pinned pre-publication transport probes.
 func (r *gatewayRebindCompositionRunner) currentEndpointHead(endpointURL string) bool {
 	var matched generatedroute.RouteEndpoint
 	urlMatches, aliasMatches := 0, 0
@@ -665,6 +669,11 @@ func (r *gatewayRebindCompositionRunner) currentEndpointHead(endpointURL string)
 	endpointAttachment := endpoint.Networks[matched.NetworkName]
 	if endpointAttachment == nil || endpointAttachment.IPAddress == "" || !containsString(endpointAttachment.Aliases, matched.NetworkAlias) {
 		return false
+	}
+	// A direct request inside the attached gateway resolves via Docker
+	// DNS even while Caddy is still serving the dormant projection.
+	if r.publicationEndpoints[matched] {
+		return true
 	}
 	var config caddyConfig
 	if json.Unmarshal(r.currentLiveBody(), &config) != nil {

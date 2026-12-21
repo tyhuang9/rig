@@ -104,8 +104,13 @@ func (d gatewayWithdrawalObserver) selectedWithdrawalLocked(ctx context.Context)
 // Use the terminal for immutable Docker ownership only. The V2 projection
 // supplies the retained network census and the separate serving endpoints.
 func gatewayWithdrawalProjection(target gatewayCurrentPhysicalTarget, state gatewayCurrentRouteStateV2) (gatewayCurrentProjectionV2, bool) {
+	projection, ok := gatewayLifecycleProjection(target, state)
+	return projection, ok && len(projection.DormantApps) > 0
+}
+
+func gatewayLifecycleProjection(target gatewayCurrentPhysicalTarget, state gatewayCurrentRouteStateV2) (gatewayCurrentProjectionV2, bool) {
 	projection, err := projectGatewayCurrentStateV2(state)
-	if err != nil || len(projection.DormantApps) == 0 || state.SourceV1 == nil ||
+	if err != nil || state.SourceV1 == nil ||
 		!validGatewayCurrentPhysicalTarget(target) || target.Pending != nil || target.LANRecovery != nil ||
 		state.SourceV1.Digest != target.State.Digest || state.SourceV1.Revision != target.State.Revision ||
 		!gatewayCurrentV2MatchesSelectedOrigin(state, gatewayCurrentSelection{
@@ -127,9 +132,12 @@ func (d gatewayWithdrawalObserver) matchesWithdrawal(ctx context.Context, target
 	state gatewayCurrentRouteStateV2,
 ) bool {
 	projection, ok := gatewayWithdrawalProjection(target, state)
-	if !ok {
-		return false
-	}
+	return ok && d.matchesLifecycleProjection(ctx, target, state, projection)
+}
+
+func (d gatewayWithdrawalObserver) matchesLifecycleProjection(ctx context.Context, target gatewayCurrentPhysicalTarget,
+	state gatewayCurrentRouteStateV2, projection gatewayCurrentProjectionV2,
+) bool {
 	expected, err := gatewayCurrentPhysicalConfigBytesV2(state)
 	if err != nil {
 		return false
