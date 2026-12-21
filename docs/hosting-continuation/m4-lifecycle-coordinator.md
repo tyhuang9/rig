@@ -642,6 +642,62 @@ worker and test changes together. Preserve route records, immutable journal
 entries, containers and scoped runtime configuration. Require a fresh
 inspection before resuming an uncertain operation.
 
+### Health for Start on an already serving app
+
+`Retained.DispatchServingHealth` handles a generated V2 rebind Start whose
+baseline is running. Its journal begins at health. No route withdrawal,
+capacity reservation, container command or new credential is needed.
+Use the separate dormant dispatcher for stopped baselines and Restarts.
+
+The selected domain must own the worker database and runtime. Under the
+effects lease and gateway locks, check the original app anchor and the
+serving authority from the previous completed operation. Only revision
+zero accepts an uninitialized authority. Repeat the checks around the
+health wait, including physical live and restart configuration, endpoint
+transports, listeners, neighboring apps and network ownership. A callback
+expires on its first refusal or when the worker leaves the locks.
+
+Reuse the original observation intent on retry. Require a fresh healthy
+roster after the gateway check. Failure leaves the operation unresolved
+without authorizing a repair. A health receipt leaves publication pending.
+Publication and completion each perform their own checks because an
+external change can invalidate a successful probe.
+
+To roll back, stop dispatching this path and revert the serving health
+changes together. Keep immutable operation, job and gateway history.
+Do not divert a running Start into the dormant startup path.
+
+#### Local serving health evidence
+
+Go 1.26.7 passed 46 baseline cases at `5dc3c85` on Windows and WSL Ubuntu.
+At `07c1661` the two complete lifecycle packages passed the same 324 cases
+on each platform. A focused selection covered 76 cases on Windows and
+under Linux race detection. The union covers 347 distinct cases including
+subtests per platform. Three additional tagged fixtures passed on each
+platform without a daemon.
+
+The SQLite test completed Restart, reopened the controller and accepted a
+new Start against the previous publication. It interrupted the first health
+attempt after retaining the intent, refused that stale claim and recovered
+on the second attempt. Health preserved the protected file. Publication
+advanced authority without a gateway command. Both terminal receipts
+remained readable. The two-component worker tests refused an exited or
+unhealthy sibling and retried against the same intent. Gateway tests also
+covered a broken neighbor, live and restart drift, cancellation, changed
+claim, incorrect prior authority and callback reuse.
+
+```sh
+go test -race -count=1 -json -timeout=20m ./internal/applifecycle ./internal/generatedlifecycle ./internal/generatedingress -run '^Test(LifecycleWorkerProgress|WorkerServingHealth|WorkerPublicationAuthority|WorkerCompletion|WorkerHealth|WorkerStartup|GatewayCurrentLifecycle(ServingHealth|Completion|PublicationSources|StartGateway|StopGateway|PublicationAlreadyServing))'
+go test -race -count=1 -json -timeout=20m ./internal/generatedingress -run '^TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen$'
+go test -count=1 -json -timeout=20m ./internal/applifecycle ./internal/generatedlifecycle -run '^Test'
+go test -tags live_docker -json -count=1 -timeout=11m ./internal/generatedlifecycle -run '^TestRetainedRestart.*$'
+```
+
+Windows ran the same tests without race detection and with a 25-minute
+limit. These tests used real SQLite and protected files with simulated
+gateway and Docker operations. Controller registration, live process loss
+and application-owned database persistence remain unverified together.
+
 ### Restoring retained traffic after health
 
 The internal `DispatchPublication` worker resumes the publish boundary of a
@@ -655,8 +711,8 @@ withdrawal command and preceding publication. For a stopped Start or
 Restart, validate the original stopped anchor and the last Stop that
 actually withdrew traffic. Repeated observation-only stops keep that
 identity. An already serving Start can advance protected authority only
-when both physical configs already match. The separate health handoff for
-that path remains outside this change.
+when both physical configs already match. The serving health check above runs
+before that publication.
 
 Before changing traffic, retain one immutable publication intent. Check
 the exact runtime roster and hardening, health, network and alias owners,
@@ -746,8 +802,8 @@ back all three writes. No SQLite writer is held during physical probes.
 After a lost acknowledgment, `ReadCompletion` validates the immutable
 operation, receipts and matching terminal job and event. This historical
 read grants no new worker authority. It cannot repair older split records.
-Startup bookkeeping repair, the already-running Start health handoff and
-registration with the controller remain separate work.
+Startup bookkeeping repair and registration with the controller remain
+separate work.
 
 To back out, stop new dispatch and revert the completion implementation
 and tests together. Preserve protected records, containers, scoped runtime

@@ -142,6 +142,9 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			d := gatewayWithdrawalDriver{newGatewayWithdrawalObserver(m)}
+			d.preflight = func(gatewayProfileBinding) error { return nil }
+			d.hostProbe, d.containerProbe, d.servingProbe = r.hostProbe, r.containerProbe, r.hostProbe
 			if attempt == 11 {
 				// Lose the terminal acknowledgment and reacquire the controller.
 				// Historical verification must not require a new worker attempt.
@@ -158,6 +161,13 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 				if err != nil || !bytes.Equal(data, frozen) || len(r.effects) != effects+10 {
 					t.Fatal("completion changed gateway")
 				}
+				testStartOnServingRoute(t, ctx, m, db, d, applifecycle.LifecycleRequest{
+					ApplicationID: appID, ActorID: f.migration.guarded.actorID, Action: applifecycle.Start,
+					IdempotencyKey: "already-serving-start", ExpectedDesiredRevision: 1,
+				}, pins, finished, path, frozen)
+				if len(r.effects) != effects+10 {
+					t.Fatal("already serving Start issued gateway commands")
+				}
 				return
 			}
 			if _, err := db.Exec("UPDATE jobs SET status='running',phase='running',attempt=attempt+1 WHERE id=?", jobID); err != nil {
@@ -171,9 +181,6 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 			if err != nil || claim.Attempt() != attempt {
 				t.Fatalf("worker attempt: %v", err)
 			}
-			d := gatewayWithdrawalDriver{newGatewayWithdrawalObserver(m)}
-			d.preflight = func(gatewayProfileBinding) error { return nil }
-			d.hostProbe, d.containerProbe, d.servingProbe = r.hostProbe, r.containerProbe, r.hostProbe
 			if attempt < 3 {
 				journal := &interruptedWithdrawalJournal{Repository: repo}
 				interrupted := errors.New("lost worker at stop handoff")
@@ -415,5 +422,124 @@ func recordGatewayTestComponent(t *testing.T, ctx context.Context, db *sql.DB, r
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Admit a new revision against the preceding Restart's recorded publication.
+// The gateway runner and component probes are simulated. SQL and files are real.
+func testStartOnServingRoute(t *testing.T, ctx context.Context, m *Manager, db *sql.DB,
+	d gatewayWithdrawalDriver, request applifecycle.LifecycleRequest, pins applifecycle.GeneratedLifecyclePinsV1,
+	finished applifecycle.WorkerClaim, path string, frozen []byte,
+) {
+	t.Helper()
+	repo, service := applifecycle.New(db), jobs.New(db)
+	var jobID string
+	err := func() error {
+		unlock, err := m.lockGateway(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := unlock(); err != nil {
+				t.Error(err)
+			}
+		}()
+		pins.Route = applifecycle.AppRouteAnchor{}
+		anchor, err := m.readGatewayLifecycleRouteAnchorLocked(ctx, request.ApplicationID, pins)
+		if err != nil {
+			return err
+		}
+		pins.Route = anchor
+		accepted, err := repo.Accept(ctx, service, request, pins)
+		if err != nil || !accepted.Created {
+			t.Fatalf("accept new serving start: %v", err)
+		}
+		jobID = accepted.Operation.JobID
+		return nil
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := func() applifecycle.WorkerClaim {
+		if _, err := db.Exec("UPDATE jobs SET status='running',phase='running',attempt=attempt+1 WHERE id=?", jobID); err != nil {
+			t.Fatal(err)
+		}
+		job, err := service.Get(jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim, err := applifecycle.WorkerClaimFor(job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return claim
+	}
+	first := next()
+	var health applifecycle.Intent
+	interrupted := errors.New("health worker lost")
+	err = d.withServingHealth(ctx, repo.ReadServingHealthProgress, first, func(check func() error) error {
+		p, err := repo.ReadServingHealthProgress(ctx, first)
+		if err != nil || len(p.Missing) != 1 || p.PreviousPublication == nil || p.PreviousPublication.JobID != finished.JobID() {
+			t.Fatalf("lost prior serving authority: %v", err)
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		intent, created, err := repo.BeginBoundaryTx(ctx, tx, first, p.Operation, p.Missing[0])
+		if err != nil || !created {
+			t.Fatalf("serving health intent: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		health = intent
+		if err := check(); err != nil {
+			return err
+		}
+		return interrupted
+	})
+	if !errors.Is(err, interrupted) {
+		t.Fatalf("initial serving check: %v", err)
+	}
+	current := next()
+	if d.withServingHealth(ctx, repo.ReadServingHealthProgress, first, func(func() error) error {
+		t.Fatal("stale health worker entered")
+		return nil
+	}) == nil {
+		t.Fatal("accepted stale serving worker")
+	}
+	err = d.withServingHealth(ctx, repo.ReadServingHealthProgress, current, func(check func() error) error {
+		p, err := repo.ReadServingHealthProgress(ctx, current)
+		if err != nil || len(p.Pending) != 1 || p.Pending[0] != health || p.PreviousPublication == nil ||
+			p.PreviousPublication.JobID != finished.JobID() || health.WriterAttempt != first.Attempt() {
+			t.Fatalf("lost serving health history: %v", err)
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		recordGatewayTestComponent(t, ctx, db, repo, current, health, applifecycle.OutcomeHealthy)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("serving retry: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	defer clear(data)
+	if err != nil || !bytes.Equal(data, frozen) {
+		t.Fatal("health changed protected state")
+	}
+	if err := d.publish(ctx, repo, current, func() error { return nil }); err != nil {
+		t.Fatalf("publish serving start: %v", err)
+	}
+	if err := d.complete(ctx, repo, current, func() (string, error) { return strings.Repeat("b", 64), nil }); err != nil {
+		t.Fatalf("complete serving start: %v", err)
+	}
+	for _, claim := range []applifecycle.WorkerClaim{finished, current} {
+		receipt, err := repo.ReadCompletion(ctx, claim)
+		if err != nil || receipt.Outcome != applifecycle.OutcomeCompleteRunning || receipt.WriterAttempt != claim.Attempt() {
+			t.Fatalf("lost completion after serving start: %v", err)
+		}
 	}
 }

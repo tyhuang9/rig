@@ -175,3 +175,77 @@ func TestWorkerStartupRejectsWrongPath(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerServingHealth(t *testing.T) {
+	f := newRetainedAdapterFixtureWithRoute(t, 2, applifecycle.Start, applifecycle.BaselineRunning, stopDispatchAnchor())
+	read := func() (applifecycle.WorkerProgress, error) { return f.repo.ReadServingHealthProgress(f.ctx, f.claim) }
+	p, err := read()
+	if err != nil || p.Boundary != applifecycle.BoundaryHealth || len(p.Missing) != 1 ||
+		p.PreviousPublication != nil || p.CompletedWithdrawal != nil {
+		t.Fatalf("wrong initial health authority: %v", err)
+	}
+	for _, domain := range []*generatedingress.GeneratedDomain{nil, {}, f.domain} {
+		if f.adapter.DispatchServingHealth(f.ctx, f.claim, domain) == nil || len(f.runner.kinds()) != 0 {
+			t.Fatal("accepted unavailable serving gateway")
+		}
+	}
+	requireHealthJournal(t, f, 0, 0)
+	probe := func() error {
+		_, err := read()
+		return err
+	}
+	second := f.operation.Pins.Components[1].Name
+	f.runner.set(second, "exited")
+	if f.adapter.reconcileHealth(f.ctx, f.claim, probe) == nil {
+		t.Fatal("accepted exited sibling")
+	}
+	requireHealthJournal(t, f, 1, 0)
+	intent := beginIntentLookup(t, f, applifecycle.BoundaryHealth, "")
+	f.runner.set(second, "running")
+	f.runner.unhealthy = second
+	if f.adapter.reconcileHealth(f.ctx, f.claim, probe) == nil {
+		t.Fatal("accepted unhealthy sibling")
+	}
+	f.runner.unhealthy = ""
+	lost := errors.New("serving route changed")
+	checks := 0
+	if err := f.adapter.reconcileHealth(f.ctx, f.claim, func() error {
+		checks++
+		if checks == 2 {
+			return lost
+		}
+		return probe()
+	}); !errors.Is(err, lost) {
+		t.Fatalf("ignored changed gateway: %v", err)
+	}
+	requireHealthJournal(t, f, 1, 0)
+	if err := f.adapter.reconcileHealth(f.ctx, f.claim, probe); err != nil {
+		t.Fatal(err)
+	}
+	requireHealthJournal(t, f, 1, 1)
+	if _, err := read(); err == nil {
+		t.Fatal("health receipt admitted as pending")
+	}
+	pub, err := f.repo.ReadPublicationProgress(f.ctx, f.claim)
+	if err != nil || len(pub.Missing) != 1 || pub.CompletedWithdrawal != nil ||
+		beginIntentLookup(t, f, applifecycle.BoundaryHealth, "") != intent {
+		t.Fatalf("lost original health intent or changed traffic: %v", err)
+	}
+}
+
+func TestWorkerServingHealthRefusals(t *testing.T) {
+	for _, action := range []applifecycle.Action{applifecycle.Restart, applifecycle.Stop} {
+		f := newRetainedAdapterFixtureWithRoute(t, 1, action, applifecycle.BaselineRunning, stopDispatchAnchor())
+		if _, err := f.repo.ReadServingHealthProgress(f.ctx, f.claim); err == nil {
+			t.Fatal("accepted a worker requiring withdrawal")
+		}
+	}
+	f := withdrawnStartup(t, applifecycle.Start, 1)
+	writeAdapterEffect(t, f, applifecycle.BoundaryStart, f.operation.Pins.Components[0].Name, applifecycle.EffectCommand, applifecycle.OutcomeContainerRunning)
+	if p, err := f.repo.ReadStartDeliveryProgress(f.ctx, f.claim); err != nil || p.Boundary != applifecycle.BoundaryHealth {
+		t.Fatalf("expected dormant health: %v", err)
+	}
+	if _, err := f.repo.ReadServingHealthProgress(f.ctx, f.claim); err == nil {
+		t.Fatal("accepted a dormant start at health")
+	}
+}
