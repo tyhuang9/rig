@@ -719,6 +719,69 @@ separately exercises pinned container inspections. Live gateway recovery,
 process termination, application-owned database persistence and end-to-end
 job completion remain unverified.
 
+### Completing the exact retained worker attempt
+
+The internal `DispatchCompletion` path checks the final state of a generated
+V2 rebind app. It holds the controller effects lease and both gateway locks.
+It issues no gateway or container mutations. Keep public lifecycle controls
+disabled pending the separate worker integration and live acceptance.
+
+Require the original active deployment and desired revision, the running
+job attempt, all prior receipts and the matching protected traffic record.
+Retain the observation-only completion intent before the final probes.
+For Stop, verify withdrawal and every stopped container. A repeated Stop
+must still match the original Stop command behind the dormant record.
+For Start or Restart, reconstruct the recorded publication and require
+every pinned member to be running and healthy. Inspect the full roster
+on each side of gateway verification and require matching evidence.
+A failed check leaves the job unresolved and authorizes no repair.
+
+The completion transaction reserves the SQLite writer, rechecks the claim,
+and inserts the final receipt while the worker is still running. It updates
+only that attempt to succeeded and appends one fixed success event. It
+rechecks the deployment, desired head, journal, exclusions, job fields,
+event identity, timestamp and sequence before committing. A failure rolls
+back all three writes. No SQLite writer is held during physical probes.
+
+After a lost acknowledgment, `ReadCompletion` validates the immutable
+operation, receipts and matching terminal job and event. This historical
+read grants no new worker authority. It cannot repair older split records.
+Startup bookkeeping repair, the already-running Start health handoff and
+registration with the controller remain separate work.
+
+To back out, stop new dispatch and revert the completion implementation
+and tests together. Preserve protected records, containers, scoped runtime
+configuration and immutable intents and receipts. Recheck uncertain
+postconditions before resuming.
+
+#### Local completion evidence
+
+Go 1.26.7 passed 30 baseline cases at `d3b090b` on Windows and WSL Ubuntu.
+At `99d2b45` the same 50 focused cases passed on both platforms, with the
+race detector on Linux. Both full lifecycle packages passed 322 cases on
+each system. The selections overlap, covering 337 distinct cases per
+platform including subtests.
+
+The SQLite journey retained the publication intent from attempt eight,
+recorded serving on attempt nine, completed on attempt ten and reopened
+under a fresh controller lease. It recovered the terminal acknowledgment
+without another attempt, gateway command or protected write. The fixture
+simulates Docker and the component observations. Separate worker tests
+exercised roster drift and failed writes. They forced eight transaction
+failures including cancellation, a changed attempt, missing or altered
+events and a changed checkpoint. A full event budget also prevented
+success. Each failure preserved the pending completion intent.
+
+```sh
+go test -race -count=1 -json -timeout=20m ./internal/applifecycle ./internal/jobs ./internal/generatedlifecycle ./internal/generatedingress -run '^Test(LifecycleWorkerProgress|ApplicationLifecycleResolutionValidatesCompletionAndRequiredGraph|CompleteGeneratedRouteTx|RunnerCompletionAndCancellationHaveOneTerminalOutcome|WorkerPublicationAuthority|WorkerCompletion|WorkerStopDispatchDormant|WorkerStartupRecoversInterruptedRestart|GatewayCurrentLifecycle(Completion|PublicationSources|PublicationRecovery))'
+go test -race -count=1 -json -timeout=20m ./internal/generatedingress -run '^TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen$'
+go test -count=1 -json -timeout=20m ./internal/applifecycle ./internal/generatedlifecycle
+```
+
+Windows ran plain tests with a 25-minute limit. Live Caddy and Docker,
+process termination and application-owned database persistence still
+need joint verification. No managed database was introduced.
+
 ### Ordinary deployment binding storage
 
 Each ordinary deployment needs an immutable binding to its accepted desired
