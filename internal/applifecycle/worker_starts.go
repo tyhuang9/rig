@@ -158,11 +158,13 @@ func (r *Repository) retainWorkerBoundary(ctx context.Context, claim WorkerClaim
 		return WorkerProgress{}, err
 	}
 	route := boundary == BoundaryWithdraw || boundary == BoundaryPublish
-	if (boundary != BoundaryStart && boundary != BoundaryStop && !route) || progress.Boundary != boundary {
+	if progress.Boundary != boundary || (boundary != BoundaryStart && boundary != BoundaryStop && !route && boundary != BoundaryComplete) {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
-	if route && (progress.Operation.Pins.Route != anchor ||
-		len(progress.Missing)+len(progress.Pending) != 1) {
+	if route && progress.Operation.Pins.Route != anchor {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	if (route || boundary == BoundaryComplete) && len(progress.Missing)+len(progress.Pending) != 1 {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
 	for _, request := range progress.Missing {
@@ -191,6 +193,8 @@ func (r *Repository) retainWorkerBoundary(ctx context.Context, claim WorkerClaim
 		_, err = progress.PendingWithdrawal()
 	case BoundaryPublish:
 		_, err = progress.PendingPublication()
+	case BoundaryComplete:
+		_, err = progress.PendingCompletion()
 	}
 	if err != nil {
 		return WorkerProgress{}, err
@@ -215,19 +219,22 @@ func (r *Repository) GuardedWorkerProgressTx(ctx context.Context, tx *sql.Tx, cl
 	if err != nil {
 		return WorkerProgress{}, err
 	}
+	if err := checkWorkerExclusionTx(ctx, tx, claim); err != nil {
+		return WorkerProgress{}, err
+	}
+	return progress, nil
+}
+
+func checkWorkerExclusionTx(ctx context.Context, tx *sql.Tx, claim WorkerClaim) error {
 	if err := appaccess.CheckGatewayRebindFenceTx(ctx, tx); err != nil {
-		return WorkerProgress{}, errors.Join(ErrEffectNotAuthorized, err)
+		return errors.Join(ErrEffectNotAuthorized, err)
 	}
 	// A partial write for this job is recoverable. A foreign unresolved
 	// start blocks progress even after the owning job has stopped running.
-	err = scanStartIntentsQuery(ctx, tx, func(owner Operation, _ Intent, receipt *Receipt) (bool, error) {
+	return scanStartIntentsQuery(ctx, tx, func(owner Operation, _ Intent, receipt *Receipt) (bool, error) {
 		if receipt == nil && owner.JobID != claim.JobID() {
 			return false, ErrEffectNotAuthorized
 		}
 		return false, nil
 	})
-	if err != nil {
-		return WorkerProgress{}, err
-	}
-	return progress, nil
 }
