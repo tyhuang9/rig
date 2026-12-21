@@ -1,7 +1,7 @@
 // Package generatedlifecycle composes durable application lifecycle authority
 // with the generated runtime's retained-container primitives. It reconciles
-// retained stops, starts and health for admitted workers. It
-// creates no jobs, routes or public actions.
+// retained stops, starts, health and gateway publication for admitted
+// workers. It creates no jobs, deployments or public actions.
 package generatedlifecycle
 
 import (
