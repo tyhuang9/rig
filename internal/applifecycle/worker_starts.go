@@ -65,6 +65,22 @@ func (r *Repository) ReadStopDeliveryProgress(ctx context.Context, claim WorkerC
 	return progress, nil
 }
 
+// ReadStartDeliveryProgress admits dormant starts and restarts. Only a
+// stopped baseline can enter here before withdrawal. A running Restart must
+// already have every stop receipt, and a running Start stays on serving routes.
+func (r *Repository) ReadStartDeliveryProgress(ctx context.Context, claim WorkerClaim) (WorkerProgress, error) {
+	progress, err := r.readGatewayProgress(ctx, claim, BoundaryWithdraw, BoundaryStart, BoundaryHealth)
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	op := progress.Operation
+	if !op.includesStart() || op.Pins.Route.SelectedLineageKind != "gateway_rebind" ||
+		progress.Boundary == BoundaryWithdraw && op.Pins.BaselineDisposition != BaselineStopped {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	return progress, nil
+}
+
 func (r *Repository) readGatewayProgress(ctx context.Context, claim WorkerClaim, boundaries ...Boundary) (WorkerProgress, error) {
 	leave, err := r.enterWorkerScope(ctx, claim)
 	if err != nil {

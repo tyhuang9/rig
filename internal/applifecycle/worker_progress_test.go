@@ -175,6 +175,20 @@ func TestLifecycleWorkerProgressNewRevisionAfterCompleteHistory(t *testing.T) {
 		t.Fatal("completed withdrawal became pending")
 	}
 	assertJournalCounts(t, f.db, next.JobID, 1, 1)
+	for _, boundary := range []Boundary{BoundaryStop, BoundaryStart} {
+		nextBoundary, outcome := BoundaryStart, OutcomeContainerStopped
+		if boundary == BoundaryStart {
+			nextBoundary, outcome = BoundaryHealth, OutcomeContainerRunning
+		}
+		for _, name := range next.Pins.Configuration.RuntimeComponents {
+			writeEffect(t, f, current, next, boundary, name, modeFor(next, boundary), outcome)
+		}
+		p, err := f.repo.ReadWorkerProgress(context.Background(), current)
+		if err != nil || p.Boundary != nextBoundary || p.CompletedWithdrawal == nil ||
+			*p.CompletedWithdrawal != *check.CompletedWithdrawal || p.PreviousPublication == nil || *p.PreviousPublication != previous {
+			t.Fatalf("lost restart history at %s: %v", nextBoundary, err)
+		}
+	}
 }
 
 func TestLifecycleWorkerProgressRefusals(t *testing.T) {

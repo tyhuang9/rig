@@ -360,6 +360,10 @@ func (op Operation) includesStop() bool {
 	return op.Action == Stop || op.Action == Restart && op.Pins.BaselineDisposition == BaselineRunning
 }
 
+func (op Operation) includesStart() bool {
+	return op.Action == Restart || op.Action == Start && op.Pins.BaselineDisposition == BaselineStopped
+}
+
 func effectSpecs(operation Operation) ([]effectSpec, error) {
 	components := operation.Pins.Components
 	result := make([]effectSpec, 0, 2*len(components)+4)
@@ -374,7 +378,7 @@ func effectSpecs(operation Operation) ([]effectSpec, error) {
 			add(BoundaryStop, component.Name, modeForOperation(operation, BoundaryStop), OutcomeContainerStopped)
 		}
 	}
-	if operation.Action == Restart || operation.Action == Start && operation.Pins.BaselineDisposition == BaselineStopped {
+	if operation.includesStart() {
 		for _, component := range components {
 			add(BoundaryStart, component.Name, EffectCommand, OutcomeContainerRunning)
 		}

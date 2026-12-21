@@ -16,6 +16,21 @@ import (
 func (domain *GeneratedDomain) WithRetainedStopGateway(ctx context.Context, db *sql.DB,
 	claim applifecycle.WorkerClaim, run func(recheck func() error) error,
 ) error {
+	return domain.withRetainedGateway(ctx, db, claim, applifecycle.BoundaryStop, run)
+}
+
+// WithRetainedStartGateway holds the same exclusion through startup and health.
+// A stopped baseline may first record absence. A running restart must have
+// finished its stops. Neither path may publish or restore traffic here.
+func (domain *GeneratedDomain) WithRetainedStartGateway(ctx context.Context, db *sql.DB,
+	claim applifecycle.WorkerClaim, run func(recheck func() error) error,
+) error {
+	return domain.withRetainedGateway(ctx, db, claim, applifecycle.BoundaryStart, run)
+}
+
+func (domain *GeneratedDomain) withRetainedGateway(ctx context.Context, db *sql.DB,
+	claim applifecycle.WorkerClaim, phase applifecycle.Boundary, run func(func() error) error,
+) error {
 	if ctx == nil || ctx.Err() != nil || db == nil || run == nil || domain == nil ||
 		domain.construction == nil || domain.construction.domain != domain ||
 		!validGeneratedDomainConstructionResult(domain.construction.reservation, domain.construction) ||
@@ -23,8 +38,17 @@ func (domain *GeneratedDomain) WithRetainedStopGateway(ctx context.Context, db *
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	repo := applifecycle.New(db)
+	var delivery dormantDelivery
+	switch phase {
+	case applifecycle.BoundaryStop:
+		delivery = stopDelivery(repo)
+	case applifecycle.BoundaryStart:
+		delivery = startDelivery(repo)
+	default:
+		return gatewayCurrentPhysicalDriverError(ctx)
+	}
 	// Prove the worker and matching effects lease before daemon inspection.
-	if _, err := repo.ReadStopDeliveryProgress(ctx, claim); err != nil {
+	if _, err := delivery.read(ctx, claim); err != nil {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	m := domain.Gateway()
@@ -34,24 +58,41 @@ func (domain *GeneratedDomain) WithRetainedStopGateway(ctx context.Context, db *
 	}
 	defer leave()
 	driver := gatewayWithdrawalDriver{newGatewayWithdrawalObserver(m)}
-	return driver.withStopGateway(ctx, repo, claim, run)
-}
-
-type gatewayStopReader interface {
-	ReadStopProgress(context.Context, applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error)
+	return driver.withDormantGateway(ctx, delivery, claim, run)
 }
 
 type gatewayStopJournal interface {
 	gatewayWithdrawalJournal
-	gatewayStopReader
+	ReadStopProgress(context.Context, applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error)
 	ReadStopDeliveryProgress(context.Context, applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error)
 }
 
-func (d gatewayWithdrawalDriver) withStopGateway(ctx context.Context, repo gatewayStopJournal,
+type gatewayStartJournal interface {
+	gatewayWithdrawalJournal
+	ReadStartDeliveryProgress(context.Context, applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error)
+}
+
+type deliveryReader func(context.Context, applifecycle.WorkerClaim) (applifecycle.WorkerProgress, error)
+
+type dormantDelivery struct {
+	gatewayWithdrawalJournal
+	read, observe deliveryReader
+	withdrawal    func(applifecycle.WorkerProgress) (applifecycle.Intent, error)
+}
+
+func stopDelivery(repo gatewayStopJournal) dormantDelivery {
+	return dormantDelivery{repo, repo.ReadStopDeliveryProgress, repo.ReadStopProgress, applifecycle.WorkerProgress.StopWithdrawal}
+}
+
+func startDelivery(repo gatewayStartJournal) dormantDelivery {
+	return dormantDelivery{repo, repo.ReadStartDeliveryProgress, repo.ReadStartDeliveryProgress, applifecycle.WorkerProgress.StartWithdrawal}
+}
+
+func (d gatewayWithdrawalDriver) withDormantGateway(ctx context.Context, repo dormantDelivery,
 	claim applifecycle.WorkerClaim, run func(func() error) error,
 ) (result error) {
 	m := d.manager
-	if ctx == nil || m == nil || repo == nil || run == nil || claim.JobID() == "" || claim.Attempt() < 1 {
+	if ctx == nil || m == nil || repo.gatewayWithdrawalJournal == nil || run == nil || claim.JobID() == "" || claim.Attempt() < 1 {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	leave, err := deploymenteffects.EnterScope(ctx, m.options.WorkingDirectory)
@@ -71,8 +112,8 @@ func (d gatewayWithdrawalDriver) withStopGateway(ctx context.Context, repo gatew
 	}()
 
 	// Re-read under both gateway locks. Never infer a pending withdrawal
-	// from failure to read a stop, or fall back to applying it after receipt.
-	p, err := repo.ReadStopDeliveryProgress(ctx, claim)
+	// from failure to read progress, or fall back to applying it after receipt.
+	p, err := repo.read(ctx, claim)
 	if err != nil || p.Operation.JobID != claim.JobID() || ctx.Err() != nil || m.gatewayRebindAdmissionBlocked() {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
@@ -81,10 +122,10 @@ func (d gatewayWithdrawalDriver) withStopGateway(ctx context.Context, repo gatew
 		if err := d.withdrawLocked(ctx, repo, claim); err != nil {
 			return err
 		}
-	case applifecycle.BoundaryStop:
-		// Recovery begins with fresh observation below.
 	default:
-		return gatewayCurrentPhysicalDriverError(ctx)
+		if _, err := repo.withdrawal(p); err != nil {
+			return gatewayCurrentPhysicalDriverError(ctx)
+		}
 	}
 
 	// Quiesce any in-flight check before unlocking and reject saved callbacks.
@@ -104,7 +145,7 @@ func (d gatewayWithdrawalDriver) withStopGateway(ctx context.Context, repo gatew
 		if closed || ctx.Err() != nil {
 			return gatewayCurrentPhysicalDriverError(ctx)
 		}
-		err := d.checkStoppedGatewayLocked(ctx, repo, claim)
+		err := d.checkDormantGatewayLocked(ctx, repo, claim)
 		if err != nil {
 			closed = true
 		}
@@ -119,41 +160,41 @@ func (d gatewayWithdrawalDriver) withStopGateway(ctx context.Context, repo gatew
 // The first read identifies exactly the dormant target of the receipted
 // withdrawal. The second must still describe the same physical projection
 // and worker, even if another attempt has started during a slow probe.
-func (d gatewayWithdrawalObserver) checkStoppedGatewayLocked(ctx context.Context, repo gatewayStopReader,
+func (d gatewayWithdrawalObserver) checkDormantGatewayLocked(ctx context.Context, repo dormantDelivery,
 	claim applifecycle.WorkerClaim,
 ) error {
-	first, err := d.stopSnapshotLocked(ctx, repo, claim)
+	first, err := d.dormantSnapshotLocked(ctx, repo, claim)
 	if err != nil || !d.matchesWithdrawal(ctx, first.target, first.state) {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
-	last, err := d.stopSnapshotLocked(ctx, repo, claim)
+	last, err := d.dormantSnapshotLocked(ctx, repo, claim)
 	if err != nil || !reflect.DeepEqual(first, last) || ctx.Err() != nil || d.manager.gatewayRebindAdmissionBlocked() {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	return nil
 }
 
-type gatewayStopSnapshot struct {
+type dormantSnapshot struct {
 	target   gatewayCurrentPhysicalTarget
 	state    gatewayCurrentRouteStateV2
 	progress applifecycle.WorkerProgress
 }
 
-func (d gatewayWithdrawalObserver) stopSnapshotLocked(ctx context.Context, repo gatewayStopReader,
+func (d gatewayWithdrawalObserver) dormantSnapshotLocked(ctx context.Context, repo dormantDelivery,
 	claim applifecycle.WorkerClaim,
-) (gatewayStopSnapshot, error) {
+) (dormantSnapshot, error) {
 	target, state, err := d.selectedWithdrawalLocked(ctx)
 	if err != nil {
-		return gatewayStopSnapshot{}, err
+		return dormantSnapshot{}, err
 	}
-	progress, err := repo.ReadStopProgress(ctx, claim)
+	progress, err := repo.observe(ctx, claim)
 	if err != nil || progress.Operation.JobID != claim.JobID() {
-		return gatewayStopSnapshot{}, errGatewayWithdrawalPlan
+		return dormantSnapshot{}, errGatewayWithdrawalPlan
 	}
-	intent, err := progress.StopWithdrawal()
+	intent, err := repo.withdrawal(progress)
 	if err != nil || intent.WriterAttempt > claim.Attempt() ||
 		state.Apps[progress.Operation.ApplicationID].Traffic != gatewayCurrentTrafficDormantV2 {
-		return gatewayStopSnapshot{}, errGatewayWithdrawalPlan
+		return dormantSnapshot{}, errGatewayWithdrawalPlan
 	}
 	// Running baselines must reconstruct the overwritten publication. An
 	// observation-only baseline must still match its original stopped anchor.
@@ -163,7 +204,7 @@ func (d gatewayWithdrawalObserver) stopSnapshotLocked(ctx context.Context, repo 
 		_, err = proposeGatewayWithdrawalV2(state, progress, intent)
 	}
 	if err != nil {
-		return gatewayStopSnapshot{}, errGatewayWithdrawalPlan
+		return dormantSnapshot{}, errGatewayWithdrawalPlan
 	}
-	return gatewayStopSnapshot{target: target, state: state, progress: progress}, nil
+	return dormantSnapshot{target: target, state: state, progress: progress}, nil
 }

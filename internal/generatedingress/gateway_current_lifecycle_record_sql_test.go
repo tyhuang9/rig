@@ -5,6 +5,7 @@ package generatedingress
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"strings"
@@ -50,9 +51,9 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 	appID := f.migration.guarded.appID
 	var jobID, path string
 	var frozen []byte
-	var stop applifecycle.Intent
+	var stop, start applifecycle.Intent
 	defer func() { clear(frozen) }()
-	for attempt := 1; attempt <= 4; attempt++ {
+	for attempt := 1; attempt <= 7; attempt++ {
 		func() {
 			m := freshGatewayRebindRecoveryManager(f.manager)
 			ctx := context.Background()
@@ -187,6 +188,64 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 
 				return
 			}
+			// Reopen with a new owner after the cancelled attempt. The gateway
+			// fixture simulates the two component receipts, leaving Docker
+			// dispatch and its census checks to the worker suite.
+			if attempt >= 5 {
+				if attempt == 5 {
+					if _, err := repo.ReadStartDeliveryProgress(ctx, claim); err == nil {
+						t.Fatal("accepted missing stop receipt")
+					}
+					recordGatewayTestComponent(t, ctx, db, repo, claim, stop, applifecycle.OutcomeContainerStopped)
+				}
+				entered := false
+				err := d.withDormantGateway(ctx, startDelivery(repo), claim, func(check func() error) error {
+					entered = true
+					if attempt == 5 {
+						if err := repo.RetainStartRoster(ctx, claim); err != nil {
+							return err
+						}
+					}
+					p, err := repo.ReadStartDeliveryProgress(ctx, claim)
+					if err != nil {
+						return err
+					}
+					withdrawal, err := p.StartWithdrawal()
+					if err != nil || withdrawal.WriterAttempt != 1 {
+						t.Fatalf("lost withdrawal: %v", err)
+					}
+					if attempt == 7 {
+						if p.Boundary != applifecycle.BoundaryHealth || len(p.Missing) != 1 || len(p.Pending) != 0 {
+							t.Fatal("expected unstarted health")
+						}
+						if _, err := db.Exec("UPDATE jobs SET phase='cancelling' WHERE id=?", jobID); err != nil {
+							t.Fatal(err)
+						}
+						return check()
+					}
+					if p.Boundary != applifecycle.BoundaryStart || len(p.Pending) != 1 || p.Pending[0].WriterAttempt != 5 {
+						t.Fatal("missing original start intent")
+					}
+					if attempt == 5 {
+						start = p.Pending[0]
+					} else {
+						if p.Pending[0] != start {
+							t.Fatal("start intent changed across retry")
+						}
+						recordGatewayTestComponent(t, ctx, db, repo, claim, start, applifecycle.OutcomeContainerRunning)
+					}
+					return check()
+				})
+				if !entered || (err != nil) != (attempt == 7) {
+					t.Fatalf("startup handoff attempt %d: %v", attempt, err)
+				}
+				data, err := os.ReadFile(path)
+				defer clear(data)
+				if err != nil || !bytes.Equal(frozen, data) || len(r.effects) != effects+5 {
+					t.Fatal("startup changed gateway")
+				}
+				return
+			}
 			// Attempt three resumes after withdrawal but before retaining stops.
 			// Attempt four must see that roster under a new worker and owner.
 			if _, err := repo.ReadWithdrawalProgress(ctx, claim); err == nil {
@@ -234,5 +293,28 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 				t.Fatal("stop gate changed gateway")
 			}
 		}()
+	}
+}
+
+func recordGatewayTestComponent(t *testing.T, ctx context.Context, db *sql.DB, repo *applifecycle.Repository,
+	claim applifecycle.WorkerClaim, intent applifecycle.Intent, outcome applifecycle.Outcome,
+) {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	request := intent.Request
+	receipt, created, err := repo.ObserveBoundaryTx(ctx, tx, claim, intent, applifecycle.EffectProofV1{
+		Version: 1, OperationID: intent.JobID, ApplicationID: request.ApplicationID, DesiredRevision: request.DesiredRevision,
+		Boundary: request.Boundary, ComponentName: request.ComponentName, Outcome: outcome,
+		IntentDigest: intent.RequestDigest, EvidenceDigest: strings.Repeat("e", 64), PinsDigest: request.PinsDigest,
+	})
+	if err != nil || !created || receipt.WriterAttempt != claim.Attempt() {
+		t.Fatalf("component receipt: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }

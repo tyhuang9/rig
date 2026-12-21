@@ -22,7 +22,7 @@ type WorkerProgress struct {
 	// preceding completed revision. It can identify an overwritten serving
 	// route during withdrawal recovery. It never authorizes a new effect.
 	PreviousPublication *Intent
-	// CompletedWithdrawal is set only at the stop boundary after validating
+	// CompletedWithdrawal is set during stop, startup and health after validating
 	// both the immutable intent and its routes-absent receipt. It identifies
 	// the withdrawn projection to recheck, never a new command permit.
 	CompletedWithdrawal *Intent
@@ -41,6 +41,16 @@ func (p WorkerProgress) PendingWithdrawal() (Intent, error) {
 // A completed receipt cannot be presented again as a pending withdrawal.
 func (p WorkerProgress) StopWithdrawal() (Intent, error) {
 	if p.Complete || p.Boundary != BoundaryStop || p.CompletedWithdrawal == nil || !p.Operation.includesStop() {
+		return Intent{}, ErrInvalidEffect
+	}
+	return p.validateWithdrawal(*p.CompletedWithdrawal)
+}
+
+// StartWithdrawal identifies the dormant projection through the last health
+// observation. A Start on an already running application has no such proof.
+func (p WorkerProgress) StartWithdrawal() (Intent, error) {
+	if p.Complete || (p.Boundary != BoundaryStart && p.Boundary != BoundaryHealth) ||
+		p.CompletedWithdrawal == nil || !p.Operation.includesStart() {
 		return Intent{}, ErrInvalidEffect
 	}
 	return p.validateWithdrawal(*p.CompletedWithdrawal)
@@ -149,7 +159,7 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 	if seen != revision || progress.Operation.JobID != claim.JobID() {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
-	if (progress.Boundary == BoundaryWithdraw || progress.Boundary == BoundaryStop) && progress.Operation.Pins.BaselineDisposition == BaselineRunning {
+	if (progress.Boundary == BoundaryWithdraw || progress.CompletedWithdrawal != nil) && progress.Operation.Pins.BaselineDisposition == BaselineRunning {
 		progress.PreviousPublication = publication
 	}
 	return progress, nil
@@ -187,8 +197,8 @@ func nextWorkerBoundary(operation Operation, attempt int, effects []journalEffec
 			Boundary: spec.key.Boundary, ComponentName: spec.key.ComponentName, Mode: spec.mode,
 		})
 	}
-	if result.Boundary == BoundaryStop {
-		// Withdrawal is always the first boundary of Stop and running Restart.
+	if result.Boundary == BoundaryStop || operation.includesStart() && (result.Boundary == BoundaryStart || result.Boundary == BoundaryHealth) {
+		// An already-running Start goes directly to health without withdrawal.
 		if len(effects) == 0 || effects[0].spec.key.Boundary != BoundaryWithdraw ||
 			effects[0].intent == nil || effects[0].receipt == nil || effects[0].receipt.Outcome != OutcomeRoutesAbsent {
 			return WorkerProgress{}, ErrInvalidEffect
