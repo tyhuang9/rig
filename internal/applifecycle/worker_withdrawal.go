@@ -18,6 +18,19 @@ type WithdrawalObservation struct {
 // must have verified the protected and physical state. A retry after a lost
 // commit acknowledgment must resume from worker progress, never a cached proof.
 func (r *Repository) CommitWithdrawal(ctx context.Context, claim WorkerClaim, observation WithdrawalObservation) error {
+	return r.commitRouteObservation(ctx, claim, observation, BoundaryWithdraw)
+}
+
+// PublicationObservation binds serving evidence to the current worker.
+type PublicationObservation WithdrawalObservation
+
+// CommitPublication records a freshly observed serving route. It leaves
+// completion and the terminal job transition to a separate transaction.
+func (r *Repository) CommitPublication(ctx context.Context, claim WorkerClaim, observation PublicationObservation) error {
+	return r.commitRouteObservation(ctx, claim, WithdrawalObservation(observation), BoundaryPublish)
+}
+
+func (r *Repository) commitRouteObservation(ctx context.Context, claim WorkerClaim, observation WithdrawalObservation, boundary Boundary) error {
 	leave, err := r.enterWorkerScope(ctx, claim)
 	if err != nil {
 		return err
@@ -36,7 +49,19 @@ func (r *Repository) CommitWithdrawal(ctx context.Context, claim WorkerClaim, ob
 	if err != nil {
 		return err
 	}
-	intent, err := current.PendingWithdrawal()
+	var intent Intent
+	var purpose string
+	var outcome Outcome
+	switch boundary {
+	case BoundaryWithdraw:
+		intent, err = current.PendingWithdrawal()
+		purpose, outcome = "hostd/generated-ingress/routes/current/v2/withdrawal/v1", OutcomeRoutesAbsent
+	case BoundaryPublish:
+		intent, err = current.PendingPublication()
+		purpose, outcome = "hostd/generated-ingress/routes/current/v2/publication/v1", OutcomeServing
+	default:
+		return ErrInvalidEffect
+	}
 	if err != nil {
 		return errors.Join(ErrEffectNotAuthorized, err)
 	}
@@ -50,13 +75,13 @@ func (r *Repository) CommitWithdrawal(ctx context.Context, claim WorkerClaim, ob
 		Intent  string `json:"intent"`
 		Route   string `json:"route"`
 		Attempt int    `json:"attempt"`
-	}{"hostd/generated-ingress/routes/current/v2/withdrawal/v1", intent.RequestDigest, observation.RouteDigest, claim.Attempt()})
+	}{purpose, intent.RequestDigest, observation.RouteDigest, claim.Attempt()})
 	if err != nil {
 		return err
 	}
 	proof := EffectProofV1{
 		Version: 1, OperationID: op.JobID, ApplicationID: op.ApplicationID,
-		DesiredRevision: op.DesiredRevision, Boundary: BoundaryWithdraw, Outcome: OutcomeRoutesAbsent,
+		DesiredRevision: op.DesiredRevision, Boundary: boundary, Outcome: outcome,
 		IntentDigest: intent.RequestDigest, PinsDigest: op.PinsDigest, EvidenceDigest: evidence,
 	}
 	receipt, created, err := r.ObserveBoundaryTx(ctx, tx, claim, intent, proof)
@@ -70,12 +95,14 @@ func (r *Repository) CommitWithdrawal(ctx context.Context, claim WorkerClaim, ob
 	if err != nil {
 		return err
 	}
-	want := BoundaryStop
-	if op.Action != Stop && op.Pins.BaselineDisposition == BaselineStopped {
+	want, missing := BoundaryStop, len(op.Pins.Components)
+	if boundary == BoundaryPublish {
+		want, missing = BoundaryComplete, 1
+	} else if op.Action != Stop && op.Pins.BaselineDisposition == BaselineStopped {
 		want = BoundaryStart
 	}
 	if after.Operation.JobID != op.JobID || after.Operation.PinsDigest != op.PinsDigest ||
-		after.Boundary != want || len(after.Pending) != 0 || len(after.Missing) != len(op.Pins.Components) {
+		after.Boundary != want || len(after.Pending) != 0 || len(after.Missing) != missing {
 		return ErrInvalidEffect
 	}
 	return tx.Commit()

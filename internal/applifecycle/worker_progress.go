@@ -22,10 +22,13 @@ type WorkerProgress struct {
 	// preceding completed revision. It can identify an overwritten serving
 	// route during withdrawal recovery. It never authorizes a new effect.
 	PreviousPublication *Intent
-	// CompletedWithdrawal is set during stop, startup and health after validating
+	// CompletedWithdrawal is set during stop, startup, health and publication after validating
 	// both the immutable intent and its routes-absent receipt. It identifies
 	// the withdrawn projection to recheck, never a new command permit.
 	CompletedWithdrawal *Intent
+	// PreviousStop is the last receipted stop command behind a stopped
+	// baseline. Repeated observation-only stops leave that authority intact.
+	PreviousStop *Intent
 }
 
 // PendingWithdrawal validates the immutable operation and request carried by
@@ -57,11 +60,34 @@ func (p WorkerProgress) StartWithdrawal() (Intent, error) {
 }
 
 func (p WorkerProgress) validateWithdrawal(intent Intent) (Intent, error) {
+	return p.validateRouteIntent(intent, BoundaryWithdraw)
+}
+
+// PublicationWithdrawal returns the already receipted withdrawal for a
+// dormant start. A Start on a serving baseline has no such effect.
+func (p WorkerProgress) PublicationWithdrawal() (Intent, error) {
+	if p.Complete || p.Boundary != BoundaryPublish || p.CompletedWithdrawal == nil || !p.Operation.includesStart() {
+		return Intent{}, ErrInvalidEffect
+	}
+	return p.validateWithdrawal(*p.CompletedWithdrawal)
+}
+
+// PendingPublication identifies the sole pending command after health.
+// It conveys no permission to change the physical gateway.
+func (p WorkerProgress) PendingPublication() (Intent, error) {
+	if p.Complete || p.Boundary != BoundaryPublish || len(p.Missing) != 0 || len(p.Pending) != 1 ||
+		p.Operation.Pins.Route.SelectedLineageKind != "gateway_rebind" {
+		return Intent{}, ErrInvalidEffect
+	}
+	return p.validateRouteIntent(p.Pending[0], BoundaryPublish)
+}
+
+func (p WorkerProgress) validateRouteIntent(intent Intent, boundary Boundary) (Intent, error) {
 	op := p.Operation
 	if op.ExpectedRevision < 0 || op.DesiredRevision != op.ExpectedRevision+1 || op.Pins.Route.Version != RouteAnchorVersionV2 {
 		return Intent{}, ErrInvalidEffect
 	}
-	spec, ok := effectSpecFor(op, EffectKey{Boundary: BoundaryWithdraw})
+	spec, ok := effectSpecFor(op, EffectKey{Boundary: boundary})
 	if !ok || intent.WriterAttempt < 1 || validateIntentForOperation(op, intent, spec) != nil {
 		return Intent{}, ErrInvalidEffect
 	}
@@ -118,7 +144,7 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 
 	validator := DeploymentBindingValidator{repository: r}
 	var progress WorkerProgress
-	var publication *Intent
+	var publication, stop *Intent
 	var seen int64
 	err = validator.visitHistoryTx(ctx, tx, appID, func(operation Operation) error {
 		seen++
@@ -134,8 +160,16 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 				if effect.receipt == nil {
 					return ErrEffectNotAuthorized
 				}
-				if seen == revision-1 && effect.spec.key.Boundary == BoundaryPublish {
-					publication = effect.intent
+				switch effect.spec.key.Boundary {
+				case BoundaryPublish:
+					stop = nil
+					if seen == revision-1 {
+						publication = effect.intent
+					}
+				case BoundaryWithdraw:
+					if operation.Action == Stop && effect.intent.Request.Mode == EffectCommand {
+						stop = effect.intent
+					}
 				}
 			}
 			return nil
@@ -159,8 +193,11 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 	if seen != revision || progress.Operation.JobID != claim.JobID() {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
-	if (progress.Boundary == BoundaryWithdraw || progress.CompletedWithdrawal != nil) && progress.Operation.Pins.BaselineDisposition == BaselineRunning {
+	if (progress.Boundary == BoundaryWithdraw || progress.Boundary == BoundaryPublish || progress.CompletedWithdrawal != nil) && progress.Operation.Pins.BaselineDisposition == BaselineRunning {
 		progress.PreviousPublication = publication
+	}
+	if progress.Boundary == BoundaryPublish && progress.Operation.Pins.BaselineDisposition == BaselineStopped {
+		progress.PreviousStop = stop
 	}
 	return progress, nil
 }
@@ -197,7 +234,7 @@ func nextWorkerBoundary(operation Operation, attempt int, effects []journalEffec
 			Boundary: spec.key.Boundary, ComponentName: spec.key.ComponentName, Mode: spec.mode,
 		})
 	}
-	if result.Boundary == BoundaryStop || operation.includesStart() && (result.Boundary == BoundaryStart || result.Boundary == BoundaryHealth) {
+	if result.Boundary == BoundaryStop || operation.includesStart() && (result.Boundary == BoundaryStart || result.Boundary == BoundaryHealth || result.Boundary == BoundaryPublish) {
 		// An already-running Start goes directly to health without withdrawal.
 		if len(effects) == 0 || effects[0].spec.key.Boundary != BoundaryWithdraw ||
 			effects[0].intent == nil || effects[0].receipt == nil || effects[0].receipt.Outcome != OutcomeRoutesAbsent {

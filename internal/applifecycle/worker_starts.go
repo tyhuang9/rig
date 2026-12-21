@@ -38,6 +38,27 @@ func (r *Repository) RetainWithdrawal(ctx context.Context, claim WorkerClaim, an
 	return r.retainWorkerBoundary(ctx, claim, BoundaryWithdraw, anchor)
 }
 
+// RetainPublication pins the original app route, not the temporary dormant
+// projection. The gateway reconstructs and checks that anchor under its locks.
+func (r *Repository) RetainPublication(ctx context.Context, claim WorkerClaim, anchor AppRouteAnchor) (WorkerProgress, error) {
+	if anchor.Version != RouteAnchorVersionV2 || !anchor.valid() || anchor.SelectedLineageKind != "gateway_rebind" {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	return r.retainWorkerBoundary(ctx, claim, BoundaryPublish, anchor)
+}
+
+// ReadPublicationProgress requires completed health and current ownership.
+func (r *Repository) ReadPublicationProgress(ctx context.Context, claim WorkerClaim) (WorkerProgress, error) {
+	progress, err := r.readGatewayProgress(ctx, claim, BoundaryPublish)
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	if progress.Operation.Pins.Route.SelectedLineageKind != "gateway_rebind" {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	return progress, nil
+}
+
 // ReadWithdrawalProgress checks the worker, controller ownership, rebind
 // fence and unresolved starts in one short transaction. The gateway repeats
 // it after preparing a proposal. Neither snapshot is an effect permit.
@@ -136,10 +157,11 @@ func (r *Repository) retainWorkerBoundary(ctx context.Context, claim WorkerClaim
 	if err != nil {
 		return WorkerProgress{}, err
 	}
-	if (boundary != BoundaryStart && boundary != BoundaryStop && boundary != BoundaryWithdraw) || progress.Boundary != boundary {
+	route := boundary == BoundaryWithdraw || boundary == BoundaryPublish
+	if (boundary != BoundaryStart && boundary != BoundaryStop && !route) || progress.Boundary != boundary {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
-	if boundary == BoundaryWithdraw && (progress.Operation.Pins.Route != anchor ||
+	if route && (progress.Operation.Pins.Route != anchor ||
 		len(progress.Missing)+len(progress.Pending) != 1) {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
@@ -164,10 +186,14 @@ func (r *Repository) retainWorkerBoundary(ctx context.Context, claim WorkerClaim
 		}
 		progress = current
 	}
-	if boundary == BoundaryWithdraw {
-		if _, err := progress.PendingWithdrawal(); err != nil {
-			return WorkerProgress{}, err
-		}
+	switch boundary {
+	case BoundaryWithdraw:
+		_, err = progress.PendingWithdrawal()
+	case BoundaryPublish:
+		_, err = progress.PendingPublication()
+	}
+	if err != nil {
+		return WorkerProgress{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return WorkerProgress{}, err

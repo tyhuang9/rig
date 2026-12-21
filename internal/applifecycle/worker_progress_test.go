@@ -284,3 +284,35 @@ func TestLifecycleWorkerProgressRefusals(t *testing.T) {
 		assertJournalCounts(t, f.db, op.JobID, 3, 2)
 	})
 }
+
+func TestLifecycleWorkerProgressRepeatedStopsBeforePublication(t *testing.T) {
+	ctx := context.Background()
+	f, op, claim := workerFixture(t, Stop, BaselineRunning)
+	advance := func(action Action, key string) {
+		runCompleteGraph(t, f, claim, op)
+		if _, err := f.db.Exec("UPDATE jobs SET status='succeeded',phase='succeeded' WHERE id=?", op.JobID); err != nil {
+			t.Fatal(err)
+		}
+		request := f.request(action, BaselineStopped, key, op.DesiredRevision)
+		next, err := f.repo.Accept(ctx, f.jobs, request, f.pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op = next.Operation
+		claim = runningClaim(t, f, op.JobID)
+	}
+	first := op.JobID
+	advance(Stop, "repeated-stop")
+	advance(Start, "start-again")
+	writeEffect(t, f, claim, op, BoundaryWithdraw, "", EffectObservationOnly, OutcomeRoutesAbsent)
+	for _, v := range op.Pins.Components {
+		writeEffect(t, f, claim, op, BoundaryStart, v.Name, EffectCommand, OutcomeContainerRunning)
+	}
+	writeEffect(t, f, claim, op, BoundaryHealth, "", EffectObservationOnly, OutcomeHealthy)
+	p, err := f.repo.ReadWorkerProgress(ctx, claim)
+	if err != nil || p.Boundary != BoundaryPublish || p.PreviousStop == nil || p.PreviousStop.JobID != first ||
+		p.PreviousStop.Request.Mode != EffectCommand || p.PreviousPublication != nil || p.CompletedWithdrawal == nil ||
+		p.CompletedWithdrawal.Request.Mode != EffectObservationOnly || p.CompletedWithdrawal.JobID != op.JobID {
+		t.Fatalf("stopped authority lost: %v", err)
+	}
+}
