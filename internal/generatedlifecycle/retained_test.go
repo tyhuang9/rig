@@ -714,6 +714,7 @@ type retainedAdapterRunner struct {
 	uncertainStart string
 	inspectCounts  map[string]int
 	unknownAt      map[string]int
+	unhealthy      string
 	afterStart     func()
 	afterStop      func()
 	afterObserve   func()
@@ -764,7 +765,11 @@ func (r *retainedAdapterRunner) Run(_ context.Context, request runtimeprocess.Co
 		if threshold := r.unknownAt[component.pin.Name]; threshold != 0 && r.inspectCounts[component.pin.Name] >= threshold {
 			component.status = "restarting"
 		}
-		return adapterJSON(component.inspection()), nil
+		inspection := component.inspection()
+		if r.unhealthy != "" && r.unhealthy == component.pin.Name {
+			inspection["health"] = "unhealthy"
+		}
+		return adapterJSON(inspection), nil
 	case "network inspect":
 		for _, component := range r.components {
 			if component.pin.NetworkName == request.Args[len(request.Args)-1] {

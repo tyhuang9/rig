@@ -1,6 +1,6 @@
 // Package generatedlifecycle composes durable application lifecycle authority
 // with the generated runtime's retained-container primitives. It reconciles
-// component receipts and retains stop intents for admitted workers. It
+// retained stops, starts and health for admitted workers. It
 // creates no jobs, routes or public actions.
 package generatedlifecycle
 
@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 
@@ -49,9 +50,14 @@ func NewRetained(db *sql.DB, runtime *generatedruntime.Engine) (*Retained, error
 // the complete retained physical roster, reserves stopped capacity together,
 // then revalidates the same durable authority before returning.
 func (r *Retained) PrepareStarts(ctx context.Context, claim applifecycle.WorkerClaim) (*StartSet, error) {
-	if r == nil || ctx == nil {
+	if r == nil || r.repository == nil || r.runtime == nil || ctx == nil {
 		return nil, ErrRetainedAuthority
 	}
+	leave, err := r.enterControllerScope(ctx)
+	if err != nil {
+		return nil, retainedAuthorityError(err)
+	}
+	defer leave()
 	authorities, err := r.repository.PendingRuntimeStarts(ctx, claim)
 	if err != nil || len(authorities) == 0 {
 		return nil, retainedAuthorityError(err)
@@ -62,19 +68,19 @@ func (r *Retained) PrepareStarts(ctx context.Context, claim applifecycle.WorkerC
 		return nil, ErrRetainedAuthority
 	}
 	authorityMap := make(map[string]applifecycle.RuntimeStartAuthority, len(authorities))
-	pendingCount := 0
 	for _, authority := range authorities {
 		name := authority.Intent.Key.ComponentName
 		if !sameOperation(operation, authority.Operation) || targets[name].Component == "" {
 			return nil, ErrRetainedAuthority
 		}
 		authorityMap[name] = authority
-		if authority.IsPending() {
-			pendingCount++
-		}
 	}
-	if pendingCount == 0 {
-		return nil, ErrRetainedAuthority
+	set := &StartSet{
+		owner: r, operation: operation, authorities: authorityMap, targets: targets,
+		ordered: ordered, observations: make(map[string]generatedruntime.RetainedObservation, len(ordered)),
+	}
+	if err := r.requireStartProgress(ctx, claim, set); err != nil {
+		return nil, err
 	}
 	orderedTargets := make([]generatedruntime.RetainedTarget, 0, len(ordered))
 	for _, name := range ordered {
@@ -89,67 +95,70 @@ func (r *Retained) PrepareStarts(ctx context.Context, claim applifecycle.WorkerC
 		defer cancel()
 		return errors.Join(cause, r.runtime.ReleaseUnattemptedRetainedReservation(cleanupContext, reservation))
 	}
-	refreshed, err := r.repository.PendingRuntimeStarts(ctx, claim)
-	if err != nil || !sameStartAuthorities(authorities, refreshed) || ctx.Err() != nil {
-		if err == nil {
-			err = ctx.Err()
-		}
-		return nil, releaseOnFailure(retainedAuthorityError(err))
+	if err := r.requireStartSet(ctx, claim, set); err != nil {
+		return nil, releaseOnFailure(err)
 	}
-	observationMap := make(map[string]generatedruntime.RetainedObservation, len(observed))
 	for _, observation := range observed {
-		observationMap[observation.Component] = observation
+		set.observations[observation.Component] = observation
 		if authority := authorityMap[observation.Component]; authority.Receipt != nil && observation.State != generatedruntime.RetainedRunning {
 			return nil, releaseOnFailure(ErrRetainedAuthority)
 		}
 	}
-	return &StartSet{
-		owner: r, operation: operation, authorities: authorityMap, targets: targets,
-		ordered: ordered, reservation: reservation, observations: observationMap,
-	}, nil
+	set.reservation = reservation
+	return set, nil
 }
 
-// Start issues or reconciles one exact pending start. Durable authority is
+// start issues or reconciles one exact pending start. Durable authority is
 // checked before inspection, after inspection immediately before a command,
 // and again after the final observation before proof construction.
-func (r *Retained) Start(ctx context.Context, claim applifecycle.WorkerClaim, set *StartSet, component string) (applifecycle.EffectProofV1, error) {
-	if !validStartSet(r, set, component) || ctx == nil {
+func (r *Retained) start(ctx context.Context, claim applifecycle.WorkerClaim, set *StartSet, component string, recheck func() error) (applifecycle.EffectProofV1, error) {
+	if !validStartSet(r, set, component) || ctx == nil || recheck == nil {
 		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
 	}
 	expected := set.authorities[component]
 	if !expected.IsPending() {
 		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
 	}
-	if err := r.requireKnownStartRoster(ctx, set); err != nil {
+	leave, err := r.enterControllerScope(ctx)
+	if err != nil {
+		return applifecycle.EffectProofV1{}, retainedAuthorityError(err)
+	}
+	defer leave()
+	if err := r.requireStartSet(ctx, claim, set); err != nil {
+		return applifecycle.EffectProofV1{}, err
+	}
+	if _, err := r.observeStartRoster(ctx, set); err != nil {
 		return applifecycle.EffectProofV1{}, err
 	}
 	if err := r.requireStartSet(ctx, claim, set); err != nil {
 		return applifecycle.EffectProofV1{}, err
 	}
 	guard := func(guardContext context.Context) error {
-		// The earlier census prevents obviously unsafe work. Repeat the full
-		// physical roster census at the actual command boundary so another
-		// retained member becoming unknown during target inspection blocks this
-		// start as well.
-		if err := r.requireKnownStartRoster(guardContext, set); err != nil {
+		// Gateway inspection can be slow. Check every physical member and
+		// the full durable roster again after it, immediately before Docker.
+		if err := recheck(); err != nil {
 			return err
 		}
-		if err := r.requireStartSet(guardContext, claim, set); err != nil {
+		observed, err := r.observeStartRoster(guardContext, set)
+		if err != nil {
 			return err
 		}
-		return nil
+		for _, member := range observed {
+			before, ok := set.observations[member.Component]
+			if !ok || member.TargetDigest != before.TargetDigest || member.State != before.State ||
+				member.Component == component && member.State != generatedruntime.RetainedStopped {
+				return ErrRetainedAuthority
+			}
+		}
+		return r.requireStartSet(guardContext, claim, set)
 	}
 	observation, err := r.runtime.StartRetained(ctx, set.operation.JobID, set.targets[component], set.reservation, guard)
 	if err != nil {
 		return applifecycle.EffectProofV1{}, err
 	}
-	refreshed, err := r.repository.PendingRuntimeBoundary(ctx, claim, applifecycle.BoundaryStart, component)
-	if err != nil || !applifecycle.SameRuntimeStartAuthority(expected, applifecycle.RuntimeStartAuthority{
-		Operation: refreshed.Operation, Intent: refreshed.Intent, Pending: refreshed.Pending,
-	}) || ctx.Err() != nil {
-		return applifecycle.EffectProofV1{}, retainedAuthorityError(errors.Join(err, ctx.Err()))
+	if err := r.requireStartSet(ctx, claim, set); err != nil {
+		return applifecycle.EffectProofV1{}, err
 	}
-	set.observations[component] = observation
 	return retainedProof(set.operation, expected.Intent, applifecycle.OutcomeContainerRunning, []generatedruntime.RetainedObservation{observation})
 }
 
@@ -197,10 +206,10 @@ func (r *Retained) stop(ctx context.Context, claim applifecycle.WorkerClaim, bef
 	return retainedProof(before.Operation, intent, applifecycle.OutcomeContainerStopped, []generatedruntime.RetainedObservation{observation})
 }
 
-// Healthy observes the exact whole retained roster and revalidates its single
+// healthy observes the exact whole retained roster and revalidates its single
 // observation-only health intent before returning proof.
-func (r *Retained) Healthy(ctx context.Context, claim applifecycle.WorkerClaim) (applifecycle.EffectProofV1, error) {
-	if r == nil || ctx == nil {
+func (r *Retained) healthy(ctx context.Context, claim applifecycle.WorkerClaim, recheck func() error) (applifecycle.EffectProofV1, error) {
+	if r == nil || ctx == nil || recheck == nil {
 		return applifecycle.EffectProofV1{}, ErrRetainedAuthority
 	}
 	expected, err := r.repository.PendingRuntimeBoundary(ctx, claim, applifecycle.BoundaryHealth, "")
@@ -219,14 +228,39 @@ func (r *Retained) Healthy(ctx context.Context, claim applifecycle.WorkerClaim) 
 	if err != nil {
 		return applifecycle.EffectProofV1{}, err
 	}
-	refreshed, err := r.repository.PendingRuntimeBoundary(ctx, claim, applifecycle.BoundaryHealth, "")
-	if err != nil || !applifecycle.SameRuntimePendingAuthority(expected, refreshed) || ctx.Err() != nil {
-		return applifecycle.EffectProofV1{}, retainedAuthorityError(errors.Join(err, ctx.Err()))
+	// Refuse a lost claim before another physical probe and again before proof.
+	checkClaim := func() error {
+		refreshed, err := r.repository.PendingRuntimeBoundary(ctx, claim, applifecycle.BoundaryHealth, "")
+		if err != nil || !applifecycle.SameRuntimePendingAuthority(expected, refreshed) || ctx.Err() != nil {
+			return retainedAuthorityError(errors.Join(err, ctx.Err()))
+		}
+		return nil
+	}
+	if err := checkClaim(); err != nil {
+		return applifecycle.EffectProofV1{}, err
+	}
+	// Never certify pre-probe health after a slow gateway check.
+	if err := recheck(); err != nil {
+		return applifecycle.EffectProofV1{}, err
+	}
+	fresh, err := r.runtime.ObserveRetained(ctx, values)
+	if err != nil || !slices.Equal(observations, fresh) {
+		return applifecycle.EffectProofV1{}, retainedAuthorityError(err)
+	}
+	if err := checkClaim(); err != nil {
+		return applifecycle.EffectProofV1{}, err
 	}
 	return retainedProof(expected.Operation, expected.Intent, applifecycle.OutcomeHealthy, observations)
 }
 
 func (r *Retained) requireStartSet(ctx context.Context, claim applifecycle.WorkerClaim, set *StartSet) error {
+	// A closing scope refuses new admissions even while the caller holds
+	// its outer pin. Never keep a transaction open across a Docker call.
+	leave, err := r.enterControllerScope(ctx)
+	if err != nil {
+		return retainedAuthorityError(err)
+	}
+	defer leave()
 	values, err := r.repository.PendingRuntimeStarts(ctx, claim)
 	if err != nil || len(values) != len(set.ordered) {
 		return retainedAuthorityError(err)
@@ -237,15 +271,32 @@ func (r *Retained) requireStartSet(ctx context.Context, claim applifecycle.Worke
 			return ErrRetainedAuthority
 		}
 	}
+	return r.requireStartProgress(ctx, claim, set)
+}
+
+// Finish admission with a single snapshot of the current deployment, complete
+// history, worker, gateway fence and all pending start exclusions.
+func (r *Retained) requireStartProgress(ctx context.Context, claim applifecycle.WorkerClaim, set *StartSet) error {
+	pending := 0
+	for _, member := range set.authorities {
+		if member.IsPending() {
+			pending++
+		}
+	}
+	progress, err := r.readStartProgress(ctx, claim)
+	if err != nil || !sameOperation(progress.Operation, set.operation) || len(progress.Pending) != pending {
+		return retainedAuthorityError(err)
+	}
+	for _, intent := range progress.Pending {
+		member, ok := set.authorities[intent.Key.ComponentName]
+		if !ok || !member.IsPending() || member.Intent != intent {
+			return ErrRetainedAuthority
+		}
+	}
 	if ctx.Err() != nil {
 		return ErrRetainedAuthority
 	}
 	return nil
-}
-
-func (r *Retained) requireKnownStartRoster(ctx context.Context, set *StartSet) error {
-	_, err := r.observeStartRoster(ctx, set)
-	return err
 }
 
 func (r *Retained) observeStartRoster(ctx context.Context, set *StartSet) ([]generatedruntime.RetainedObservation, error) {
@@ -351,18 +402,6 @@ func sameOperation(left, right applifecycle.Operation) bool {
 		left.DesiredRevision == right.DesiredRevision && left.ExpectedRevision == right.ExpectedRevision &&
 		left.Action == right.Action && left.ActorID == right.ActorID && left.IdempotencyKey == right.IdempotencyKey &&
 		left.PinsDigest == right.PinsDigest
-}
-
-func sameStartAuthorities(left, right []applifecycle.RuntimeStartAuthority) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for index := range left {
-		if !applifecycle.SameRuntimeStartAuthority(left[index], right[index]) {
-			return false
-		}
-	}
-	return true
 }
 
 func retainedAuthorityError(err error) error {

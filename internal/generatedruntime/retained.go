@@ -275,6 +275,17 @@ func (e *Engine) StartRetained(ctx context.Context, operationID string, target R
 	return RetainedObservation{}, &Error{Code: DiagnosticCandidateExited}
 }
 
+// CheckRetainedScope rejects a foreign or closed runtime before a worker
+// journals an observation intent. The check grants no runtime authority.
+func (e *Engine) CheckRetainedScope(ctx context.Context) error {
+	leave, err := e.enterRetained(ctx)
+	if err != nil {
+		return err
+	}
+	leave()
+	return nil
+}
+
 // WaitRetainedHealthy observes the exact complete roster. It performs no
 // cleanup on failure and keeps the live effects scope pinned for the bounded
 // health wait.
