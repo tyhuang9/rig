@@ -9,6 +9,17 @@ import (
 	"github.com/hostd/hostd/internal/generatedruntime"
 )
 
+// DispatchServingHealth observes a Start on an already running app. It does
+// not reserve capacity or issue commands. Publication remains a separate step.
+func (r *Retained) DispatchServingHealth(ctx context.Context, claim applifecycle.WorkerClaim, domain *generatedingress.GeneratedDomain) error {
+	if r == nil || r.repository == nil || r.runtime == nil || ctx == nil || !r.runtime.OwnsRetainedDomain(domain) {
+		return ErrRetainedAuthority
+	}
+	return domain.WithServingHealthGateway(ctx, r.db, claim, func(recheck func() error) error {
+		return r.reconcileHealth(ctx, claim, recheck)
+	})
+}
+
 // DispatchStartsAndHealth resumes one withdrawn rebind application under the
 // caller's effects lease. Return newly committed component receipts even on
 // failure. Success leaves publish unstarted and the gateway dormant.
