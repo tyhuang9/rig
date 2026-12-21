@@ -129,7 +129,7 @@ func (d gatewayWithdrawalDriver) withLifecycleLocks(ctx context.Context, claim a
 
 func (d gatewayWithdrawalDriver) dormantGatewayLocked(ctx context.Context, repo dormantDelivery,
 	claim applifecycle.WorkerClaim, run func(func() error) error,
-) (result error) {
+) error {
 	m := d.manager
 	// Re-read under both gateway locks. Never infer a pending withdrawal
 	// from failure to read progress, or fall back to applying it after receipt.
@@ -148,6 +148,12 @@ func (d gatewayWithdrawalDriver) dormantGatewayLocked(ctx context.Context, repo 
 		}
 	}
 
+	return runWithGatewayRecheck(ctx, run, func() error {
+		return d.checkDormantGatewayLocked(ctx, repo, claim)
+	})
+}
+
+func runWithGatewayRecheck(ctx context.Context, run func(func() error) error, probe func() error) (result error) {
 	// Quiesce any in-flight check before unlocking and reject saved callbacks.
 	var mu sync.Mutex
 	closed := false
@@ -165,7 +171,7 @@ func (d gatewayWithdrawalDriver) dormantGatewayLocked(ctx context.Context, repo 
 		if closed || ctx.Err() != nil {
 			return gatewayCurrentPhysicalDriverError(ctx)
 		}
-		err := d.checkDormantGatewayLocked(ctx, repo, claim)
+		err := probe()
 		if err != nil {
 			closed = true
 		}

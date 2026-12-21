@@ -204,7 +204,8 @@ func (r *Repository) progressForStatusTx(ctx context.Context, tx *sql.Tx, claim 
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
 	routeCheck := progress.Boundary == BoundaryPublish || progress.Boundary == BoundaryComplete
-	if (progress.Boundary == BoundaryWithdraw || routeCheck || progress.CompletedWithdrawal != nil) && progress.Operation.Pins.BaselineDisposition == BaselineRunning {
+	servingHealth := progress.Boundary == BoundaryHealth && progress.Operation.Action == Start
+	if (progress.Boundary == BoundaryWithdraw || servingHealth || routeCheck || progress.CompletedWithdrawal != nil) && progress.Operation.Pins.BaselineDisposition == BaselineRunning {
 		progress.PreviousPublication = publication
 	}
 	if routeCheck && progress.Operation.Pins.BaselineDisposition == BaselineStopped {

@@ -86,6 +86,21 @@ func (r *Repository) ReadStopDeliveryProgress(ctx context.Context, claim WorkerC
 	return progress, nil
 }
 
+// ReadServingHealthProgress admits only a Start on an already serving V2
+// rebind app. It can never authorize a withdrawal or container command.
+func (r *Repository) ReadServingHealthProgress(ctx context.Context, claim WorkerClaim) (WorkerProgress, error) {
+	p, err := r.readGatewayProgress(ctx, claim, BoundaryHealth)
+	if err != nil {
+		return WorkerProgress{}, err
+	}
+	if p.Operation.Action != Start || p.Operation.Pins.BaselineDisposition != BaselineRunning ||
+		p.Operation.Pins.Route.SelectedLineageKind != "gateway_rebind" || p.CompletedWithdrawal != nil ||
+		(p.Operation.ExpectedRevision != 0 && p.PreviousPublication == nil) {
+		return WorkerProgress{}, ErrEffectNotAuthorized
+	}
+	return p, nil
+}
+
 // ReadStartDeliveryProgress admits dormant starts and restarts. Only a
 // stopped baseline can enter here before withdrawal. A running Restart must
 // already have every stop receipt, and a running Start stays on serving routes.
