@@ -320,6 +320,19 @@ func newRetainedAdapterFixtureWithRoute(t *testing.T, componentCount int, action
 	baseline applifecycle.BaselineDisposition, route applifecycle.AppRouteAnchor,
 ) *retainedAdapterFixture {
 	t.Helper()
+	return newRetainedFixture(t, componentCount, action, baseline, route, nil)
+}
+
+// The live fixture delegates application commands and image preparation.
+// Both paths use the same controller stores, candidate owner and gateway double.
+type retainedDockerFixture struct {
+	executable string
+	runner     runtimeprocess.CommandRunner
+	image      func(adapterContainer) string
+}
+
+func newRetainedFixture(t *testing.T, componentCount int, action applifecycle.Action, baseline applifecycle.BaselineDisposition, route applifecycle.AppRouteAnchor, docker *retainedDockerFixture) *retainedAdapterFixture {
+	t.Helper()
 	root := generateddomain.NewRetainedRoot(t)
 	directories, err := runtimedocker.PrepareControllerDirectories(root)
 	if err != nil {
@@ -369,7 +382,11 @@ func newRetainedAdapterFixtureWithRoute(t *testing.T, componentCount int, action
 		t.Fatal(err)
 	}
 	runner := newRetainedAdapterRunner(nil, "", "", "", "")
-	runner.absentError = retainedAdapterExitOne(t)
+	if docker == nil {
+		runner.absentError = retainedAdapterExitOne(t)
+	} else {
+		runner.delegate = docker.runner
+	}
 	process := generateddomain.NewRunner(generateddomain.Options{Fallback: runner, MemoryAvailableBytes: 8 << 30, DiskAvailableBytes: 8 << 30})
 	environment := &noEnvironmentStager{}
 	options := generatedruntime.EngineOptions{
@@ -377,6 +394,12 @@ func newRetainedAdapterFixtureWithRoute(t *testing.T, componentCount int, action
 		WorkingDirectory: directories.WorkingDirectory, CommandTimeout: time.Second, HealthTimeout: time.Second,
 		HealthPollInterval: 100 * time.Millisecond, OutputLimit: 64 << 10, ReplacementDiskBytes: 128 << 20,
 		Limits: generatedruntime.ContainerLimits{MemoryBytes: 512 << 20, MilliCPUs: 1000, PIDs: 256, TmpfsBytes: 64 << 20, LogSize: "10m", LogFiles: 3},
+	}
+	if docker != nil {
+		options.DockerExecutable = docker.executable
+		options.CommandTimeout = 30 * time.Second
+		options.HealthTimeout = 2 * time.Minute
+		options.HealthPollInterval = time.Second
 	}
 	// Construct the real empty domain before creating any deployment or lifecycle
 	// history. The transcript supplies only process observations, never authority.
@@ -504,11 +527,6 @@ func newRetainedAdapterFixtureWithRoute(t *testing.T, componentCount int, action
 		containerName := network + "-c-" + retainedDigest(name)[:12] + "-" + string(generatedruntime.SlotBlue)
 		alias := "rig-c-" + retainedDigest(name)[:12] + "-" + string(generatedruntime.SlotBlue)
 		definition, image := retainedDigest(name+"-definition"), "sha256:"+retainedDigest(name+"-image")
-		mustExec(t, db, `INSERT INTO generated_image_artifacts(id,release_id,deployment_plan_revision_id,deployment_plan_revision_number,component_id,compiler_version,build_definition_digest,attempt_number,image_content_id,state,created_at,updated_at,finished_at)
-			VALUES(?,?,?,?,?,'test',?,1,?,'ready',?,?,?)`, artifactID, releaseID, plan.ID, plan.RevisionNumber, name, definition, image, stamp, stamp, stamp)
-		if _, err := runtimeState.SetImageReady(ctx, appID, deploymentID, name, artifactID); err != nil {
-			t.Fatal(err)
-		}
 		component := applifecycle.RetainedComponent{
 			Name: name, Role: protected.Role, Technology: protected.Technology, ContainerID: containerID,
 			ContainerName: containerName, ArtifactID: artifactID, ImageContentID: image,
@@ -518,9 +536,20 @@ func newRetainedAdapterFixtureWithRoute(t *testing.T, componentCount int, action
 				CPUQuota: 100000, CPUPeriod: 100000, PIDsLimit: 256, TmpfsBytes: 64 << 20,
 				LogDriver: "local", LogMaxSize: "10m", LogMaxFiles: 3, HardeningPolicyVersion: "v1"},
 		}
-		components = append(components, component)
-		runner.components[containerID] = &adapterContainer{pin: component, runCommand: protected.RunCommand,
+		record := &adapterContainer{pin: component, runCommand: protected.RunCommand,
 			appID: appID, deploymentID: deploymentID, releaseID: releaseID, planID: plan.ID, status: "absent"}
+		if docker != nil {
+			image = docker.image(*record)
+			component.ImageContentID = image
+			record.pin = component
+		}
+		mustExec(t, db, `INSERT INTO generated_image_artifacts(id,release_id,deployment_plan_revision_id,deployment_plan_revision_number,component_id,compiler_version,build_definition_digest,attempt_number,image_content_id,state,created_at,updated_at,finished_at)
+			VALUES(?,?,?,?,?,'test',?,1,?,'ready',?,?,?)`, artifactID, releaseID, plan.ID, plan.RevisionNumber, name, definition, image, stamp, stamp, stamp)
+		if _, err := runtimeState.SetImageReady(ctx, appID, deploymentID, name, artifactID); err != nil {
+			t.Fatal(err)
+		}
+		components = append(components, component)
+		runner.components[containerID] = record
 	}
 	if err := deploymentRepository.Gate(ctx, deployments.GateRequest{Claim: originalClaim, DeploymentID: deploymentID}); err != nil {
 		t.Fatal(err)
@@ -542,7 +571,7 @@ func newRetainedAdapterFixtureWithRoute(t *testing.T, componentCount int, action
 	}
 	var invocations []generatedingress.GeneratedCandidateInvocation
 	var endpoints []generatedruntime.RouteEndpoint
-	for _, component := range components {
+	for index, component := range components {
 		invocation, err := execution.BeginCreate(component.Name)
 		if err != nil {
 			t.Fatal(err)
@@ -550,6 +579,15 @@ func newRetainedAdapterFixtureWithRoute(t *testing.T, componentCount int, action
 		identity, err := execution.CreateAndRecord(invocation)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if docker != nil {
+			// Only the real candidate receipt can supply Docker's assigned ID.
+			recorded := runner.components[component.ContainerID]
+			delete(runner.components, component.ContainerID)
+			component.ContainerID = identity.ContainerID
+			components[index] = component
+			recorded.pin = component
+			runner.components[component.ContainerID] = recorded
 		}
 		if identity.ContainerID != component.ContainerID || identity.ContainerName != component.ContainerName || identity.NetworkAlias != component.NetworkAlias {
 			t.Fatal("candidate fixture differs from protected component identity")
@@ -707,6 +745,7 @@ func beginIntentLookup(t *testing.T, fixture *retainedAdapterFixture, boundary a
 }
 
 type retainedAdapterRunner struct {
+	delegate       runtimeprocess.CommandRunner
 	mu             sync.Mutex
 	components     map[string]*adapterContainer
 	requests       []runtimeprocess.CommandRequest
@@ -714,6 +753,7 @@ type retainedAdapterRunner struct {
 	uncertainStart string
 	inspectCounts  map[string]int
 	unknownAt      map[string]int
+	unhealthy      string
 	afterStart     func()
 	afterStop      func()
 	afterObserve   func()
@@ -739,11 +779,14 @@ func newRetainedAdapterRunner(components []applifecycle.RetainedComponent, appID
 	return &retainedAdapterRunner{components: values, inspectCounts: make(map[string]int), unknownAt: make(map[string]int)}
 }
 
-func (r *retainedAdapterRunner) Run(_ context.Context, request runtimeprocess.CommandRequest) (runtimeprocess.CommandResult, error) {
+func (r *retainedAdapterRunner) Run(ctx context.Context, request runtimeprocess.CommandRequest) (runtimeprocess.CommandResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	request.Args = append([]string(nil), request.Args...)
 	r.requests = append(r.requests, request)
+	if r.delegate != nil {
+		return r.delegate.Run(ctx, request)
+	}
 	kind := adapterCommandKind(request.Args)
 	switch kind {
 	case "container inspect":
@@ -764,7 +807,11 @@ func (r *retainedAdapterRunner) Run(_ context.Context, request runtimeprocess.Co
 		if threshold := r.unknownAt[component.pin.Name]; threshold != 0 && r.inspectCounts[component.pin.Name] >= threshold {
 			component.status = "restarting"
 		}
-		return adapterJSON(component.inspection()), nil
+		inspection := component.inspection()
+		if r.unhealthy != "" && r.unhealthy == component.pin.Name {
+			inspection["health"] = "unhealthy"
+		}
+		return adapterJSON(inspection), nil
 	case "network inspect":
 		for _, component := range r.components {
 			if component.pin.NetworkName == request.Args[len(request.Args)-1] {

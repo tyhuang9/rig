@@ -10,6 +10,12 @@ import (
 	"github.com/hostd/hostd/internal/jobs"
 )
 
+func (d gatewayWithdrawalDriver) withStopGateway(ctx context.Context, repo gatewayStopJournal,
+	claim applifecycle.WorkerClaim, run func(func() error) error,
+) error {
+	return d.withDormantGateway(ctx, stopDelivery(repo), claim, run)
+}
+
 type stopProgressReader struct {
 	*withdrawalRecordingJournal
 	reads    int

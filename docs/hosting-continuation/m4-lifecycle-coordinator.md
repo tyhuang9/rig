@@ -557,6 +557,91 @@ domain, process loss, traffic checks and database persistence is outstanding.
 Keep public controls disabled. To roll back, leave dispatch disabled and
 preserve the protected route, retained containers, intents and receipts.
 
+### Guarded startup and health for a dormant rebind application
+
+`Retained.DispatchStartsAndHealth` handles a Start or Restart of a stopped
+application and the startup half of a running Restart. It requires the
+worker's effects lease, the selected generated V2 rebind domain, its database
+and the engine bound to its candidate authority. A stopped baseline may
+record absence without changing the route. A running Restart must already
+have all stop receipts. A Start on a running application has no withdrawal
+and requires a separate serving path.
+
+Hold the gateway locks across the worker callback. Use the completed
+withdrawal and previous publication to identify the expected dormant
+projection. Recheck protected selection, worker authority, live and restart
+configuration, listeners, adjacent applications and network ownership.
+Reject changed authority, cancellation and reuse after a failed check or
+unlock. A historical receipt alone cannot authorize a new command.
+
+Retain the complete start roster before inspection. Recover running members
+before starting another sibling. Reserve capacity for all stopped members
+together and rebuild the reservation after every committed batch. Recheck
+the full roster and current claim after each slow gateway probe. A failed
+acknowledgment keeps the attempted charge on the engine until the same
+operation can prove its outcome. A retry at health also reconciles a failed
+final release. This in-memory charge cannot establish recovery after process
+loss. Preserve the durable pending operation and require a new physical
+census.
+
+Record an observation-only health intent, wait outside the SQL writer and
+confirm the entire healthy roster again after verifying the gateway. The
+writer must still match the worker, deployment, pins and original intent.
+Success leaves publish unstarted. No route is restored and no job is
+completed here.
+
+#### Verification on 20 December 2026
+
+The initial Windows and Linux selection passed 65 cases on each system.
+The full lifecycle package passed 105 cases on both. Three additional
+`live_docker` build-tagged checks ran without a daemon on each platform.
+Counts include subtests and overlap. The gateway test reopened SQLite six
+times across seven attempts with new controller and effects leases. It
+preserved the original withdrawal and start intents, checked the unchanged
+route bytes and refused a cancelled health worker. That test simulated
+component receipts. The worker tests exercised the separate command path,
+including sibling drift, an unknown start, rollback, capacity recovery and
+health loss during a gateway check.
+
+```sh
+go test -count=1 -json -timeout=25m ./internal/generatedlifecycle
+go test -tags live_docker -count=1 -json ./internal/generatedlifecycle -run '^TestRetainedRestart'
+go test -race -count=1 -json -timeout=20m ./internal/generatedingress -run '^TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen$'
+```
+
+The Windows ingress selection exceeded the default ten-minute timeout during
+the SQLite recovery test. Three focused runs covered all 18 gateway lifecycle
+tests and their subtests, with 138 passes. A Linux race selection reached
+its 20-minute limit after 34 cases while testing pre-commit refusal.
+The following split runs passed 124 distinct cases under the same race
+limit. All 124 matched passing Windows cases, including all 65 baseline
+cases. The combined Windows selection passed 264 distinct cases, excluding
+the three tagged fixture checks. These counts span the worker tree, the
+expanded SQLite test and the Docker fixture. The final fixture tree passed
+the full lifecycle package again on Windows and Linux.
+
+```sh
+go test -race -count=1 -json -timeout=20m ./internal/applifecycle ./internal/generatedingress ./internal/generatedruntime -run '^Test(LifecycleWorkerProgress|GatewayCurrentLifecycle(StartGateway|StopGateway|WithdrawalRecord)|RetainedRuntime(AggregateStartCapacity|RequiresOwnedNetwork))'
+go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle -run '^Test(WorkerDispatch|RetainedStart)'
+go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle -run '^Test(WorkerHealth|WorkerStartup|WorkerStopDispatch)'
+go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle -run '^Test(WorkerWithdrawal|WorkerStopDispatchAdmission)'
+go test -race -count=1 -json -timeout=20m ./internal/generatedlifecycle -run '^Test(WorkerStartRoster|WorkerRecoversRunningStarts|WorkerRunningStart|RetainedAdapterRechecksWholeRosterAtStartCommandBoundary)'
+```
+
+The disposable Ubuntu job in `generated-runtime-lifecycle-ci.yml` runs
+the live test and the three tagged fixture checks. It builds a pinned web and API pair,
+stops both, aborts the first start receipt in SQLite, then resumes with a
+new claim. Expect exactly one start per original container, both healthy,
+no publication and no leftover fixture resources. The live test uses a
+simulated gateway and capacity snapshot. Its transcript is local evidence
+only. A real gateway, process loss and application-owned database persistence
+still need joint qualification.
+
+Keep public actions disabled. To back out, disable dispatch and revert the
+worker and test changes together. Preserve route records, immutable journal
+entries, containers and scoped runtime configuration. Require a fresh
+inspection before resuming an uncertain operation.
+
 ### Ordinary deployment binding storage
 
 Each ordinary deployment needs an immutable binding to its accepted desired
