@@ -26,9 +26,20 @@ func (r *Retained) checkPublicationHealth(ctx context.Context, claim applifecycl
 	if err != nil {
 		return retainedAuthorityError(err)
 	}
-	targets, names, err := targetsForOperation(before.Operation)
+	if _, err := r.observeRunningRoster(ctx, before.Operation); err != nil {
+		return err
+	}
+	after, err := r.repository.ReadPublicationProgress(ctx, claim)
+	if err != nil || !sameOperation(before.Operation, after.Operation) || ctx.Err() != nil {
+		return retainedAuthorityError(err)
+	}
+	return nil
+}
+
+func (r *Retained) observeRunningRoster(ctx context.Context, operation applifecycle.Operation) ([]generatedruntime.RetainedObservation, error) {
+	targets, names, err := targetsForOperation(operation)
 	if err != nil {
-		return ErrRetainedAuthority
+		return nil, ErrRetainedAuthority
 	}
 	values := make([]generatedruntime.RetainedTarget, 0, len(names))
 	for _, name := range names {
@@ -36,16 +47,12 @@ func (r *Retained) checkPublicationHealth(ctx context.Context, claim applifecycl
 	}
 	observed, err := r.runtime.ObserveRetained(ctx, values)
 	if err != nil || len(observed) != len(values) {
-		return retainedAuthorityError(err)
+		return nil, retainedAuthorityError(err)
 	}
 	for i, o := range observed {
 		if o.Component != names[i] || o.State != generatedruntime.RetainedRunning || !o.Healthy {
-			return ErrRetainedAuthority
+			return nil, ErrRetainedAuthority
 		}
 	}
-	after, err := r.repository.ReadPublicationProgress(ctx, claim)
-	if err != nil || !sameOperation(before.Operation, after.Operation) || ctx.Err() != nil {
-		return retainedAuthorityError(err)
-	}
-	return nil
+	return observed, nil
 }

@@ -59,8 +59,9 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 	var jobID, path string
 	var frozen []byte
 	var stop, start applifecycle.Intent
+	var finished applifecycle.WorkerClaim
 	defer func() { clear(frozen) }()
-	for attempt := 1; attempt <= 9; attempt++ {
+	for attempt := 1; attempt <= 11; attempt++ {
 		func() {
 			m := freshGatewayRebindRecoveryManager(f.manager)
 			ctx := context.Background()
@@ -141,6 +142,24 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if attempt == 11 {
+				// Lose the terminal acknowledgment and reacquire the controller.
+				// Historical verification must not require a new worker attempt.
+				receipt, err := repo.ReadCompletion(ctx, finished)
+				if err != nil || receipt.WriterAttempt != 10 || receipt.Outcome != applifecycle.OutcomeCompleteRunning {
+					t.Fatalf("completion readback: %v", err)
+				}
+				job, err := service.Get(jobID)
+				if err != nil || job.Status != string(jobs.Succeeded) || job.Attempt != 10 || job.Progress != 100 {
+					t.Fatalf("job readback: %v", err)
+				}
+				data, err := os.ReadFile(path)
+				defer clear(data)
+				if err != nil || !bytes.Equal(data, frozen) || len(r.effects) != effects+10 {
+					t.Fatal("completion changed gateway")
+				}
+				return
+			}
 			if _, err := db.Exec("UPDATE jobs SET status='running',phase='running',attempt=attempt+1 WHERE id=?", jobID); err != nil {
 				t.Fatal(err)
 			}
@@ -198,6 +217,20 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 			// Reopen with a new owner after the cancelled attempt. The gateway
 			// fixture simulates the two component receipts, leaving Docker
 			// dispatch and its census checks to the worker suite.
+			if attempt == 10 {
+				// Keep physical roster observation in the worker suite. The real
+				// gateway driver and SQL writer must only observe and commit.
+				observations := 0
+				err := d.complete(ctx, repo, claim, func() (string, error) {
+					observations++
+					return strings.Repeat("a", 64), nil
+				})
+				if err != nil || observations != 2 || len(r.effects) != effects+10 {
+					t.Fatalf("complete observations=%d gateway effects=%d err=%v", observations, len(r.effects)-effects, err)
+				}
+				finished = claim
+				return
+			}
 			if attempt >= 8 {
 				if attempt == 8 {
 					p, err := repo.ReadStartDeliveryProgress(ctx, claim)

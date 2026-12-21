@@ -49,7 +49,7 @@ func previousStoppedAuthorityV2(p applifecycle.WorkerProgress) (gatewayCurrentAp
 // command permit or a rollback file.
 func publicationSourceV2(state gatewayCurrentRouteStateV2, p applifecycle.WorkerProgress, attempt int, recorded bool) (gatewayCurrentRouteStateV2, error) {
 	op := p.Operation
-	if !validGatewayCurrentRouteStateV2(state) || p.Complete || p.Boundary != applifecycle.BoundaryPublish ||
+	if !validGatewayCurrentRouteStateV2(state) || p.Complete || (p.Boundary != applifecycle.BoundaryPublish && p.Boundary != applifecycle.BoundaryComplete) ||
 		op.Pins.Route.SelectedLineageKind != "gateway_rebind" || (op.Action != applifecycle.Start && op.Action != applifecycle.Restart) {
 		return gatewayCurrentRouteStateV2{}, errGatewayPublicationPlan
 	}
@@ -112,6 +112,10 @@ func gatewayCurrentPublicationPlanV2(state gatewayCurrentRouteStateV2, p applife
 	if err != nil || intent.WriterAttempt > attempt {
 		return gatewayPublicationPlanV2{}, errGatewayPublicationPlan
 	}
+	return publicationPlanForIntentV2(state, p, attempt, intent)
+}
+
+func publicationPlanForIntentV2(state gatewayCurrentRouteStateV2, p applifecycle.WorkerProgress, attempt int, intent applifecycle.Intent) (gatewayPublicationPlanV2, error) {
 	id := p.Operation.ApplicationID
 	authority := publicationAuthorityV2(intent, gatewayCurrentDesiredRunningV2, gatewayCurrentLifecyclePublishV2)
 	recorded := reflect.DeepEqual(state.Apps[id].Authority, authority)

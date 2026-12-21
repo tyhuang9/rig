@@ -22,13 +22,16 @@ type WorkerProgress struct {
 	// preceding completed revision. It can identify an overwritten serving
 	// route during withdrawal recovery. It never authorizes a new effect.
 	PreviousPublication *Intent
-	// CompletedWithdrawal is set during stop, startup, health and publication after validating
+	// CompletedWithdrawal is set through completion after validating
 	// both the immutable intent and its routes-absent receipt. It identifies
 	// the withdrawn projection to recheck, never a new command permit.
 	CompletedWithdrawal *Intent
 	// PreviousStop is the last receipted stop command behind a stopped
 	// baseline. Repeated observation-only stops leave that authority intact.
 	PreviousStop *Intent
+	// CompletedPublication identifies the receipted serving route to
+	// reobserve at completion. It is never a command permit.
+	CompletedPublication *Intent
 }
 
 // PendingWithdrawal validates the immutable operation and request carried by
@@ -60,13 +63,14 @@ func (p WorkerProgress) StartWithdrawal() (Intent, error) {
 }
 
 func (p WorkerProgress) validateWithdrawal(intent Intent) (Intent, error) {
-	return p.validateRouteIntent(intent, BoundaryWithdraw)
+	return p.validateWorkerIntent(intent, BoundaryWithdraw)
 }
 
 // PublicationWithdrawal returns the already receipted withdrawal for a
 // dormant start. A Start on a serving baseline has no such effect.
 func (p WorkerProgress) PublicationWithdrawal() (Intent, error) {
-	if p.Complete || p.Boundary != BoundaryPublish || p.CompletedWithdrawal == nil || !p.Operation.includesStart() {
+	if p.Complete || (p.Boundary != BoundaryPublish && p.Boundary != BoundaryComplete) ||
+		p.CompletedWithdrawal == nil || !p.Operation.includesStart() {
 		return Intent{}, ErrInvalidEffect
 	}
 	return p.validateWithdrawal(*p.CompletedWithdrawal)
@@ -79,10 +83,10 @@ func (p WorkerProgress) PendingPublication() (Intent, error) {
 		p.Operation.Pins.Route.SelectedLineageKind != "gateway_rebind" {
 		return Intent{}, ErrInvalidEffect
 	}
-	return p.validateRouteIntent(p.Pending[0], BoundaryPublish)
+	return p.validateWorkerIntent(p.Pending[0], BoundaryPublish)
 }
 
-func (p WorkerProgress) validateRouteIntent(intent Intent, boundary Boundary) (Intent, error) {
+func (p WorkerProgress) validateWorkerIntent(intent Intent, boundary Boundary) (Intent, error) {
 	op := p.Operation
 	if op.ExpectedRevision < 0 || op.DesiredRevision != op.ExpectedRevision+1 || op.Pins.Route.Version != RouteAnchorVersionV2 {
 		return Intent{}, ErrInvalidEffect
@@ -124,6 +128,12 @@ func (r *Repository) ReadWorkerProgress(ctx context.Context, claim WorkerClaim) 
 }
 
 func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim WorkerClaim) (WorkerProgress, error) {
+	return r.progressForStatusTx(ctx, tx, claim, "running")
+}
+
+// Only the private completion writer reads the succeeded state here,
+// before committing. No terminal state is exposed as worker authority.
+func (r *Repository) progressForStatusTx(ctx context.Context, tx *sql.Tx, claim WorkerClaim, status string) (WorkerProgress, error) {
 	var appID string
 	var revision int64
 	err := tx.QueryRowContext(ctx, `SELECT o.app_id,o.desired_revision
@@ -134,7 +144,7 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 		  AND t.revision_number=h.revision_number AND t.desired_state=h.desired_state AND t.created_at=h.updated_at
 		JOIN generated_runtime_active_heads a ON a.app_id=o.app_id AND a.deployment_id=o.deployment_id
 		  AND a.generation=o.active_generation AND a.release_id=o.release_id AND a.slot=o.slot
-		WHERE o.job_id=? AND j.status='running' AND j.phase<>'cancelling' AND j.attempt=?`, claim.JobID(), claim.Attempt()).Scan(&appID, &revision)
+		WHERE o.job_id=? AND j.status=? AND j.phase<>'cancelling' AND j.attempt=?`, claim.JobID(), status, claim.Attempt()).Scan(&appID, &revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
@@ -193,10 +203,11 @@ func (r *Repository) workerProgressTx(ctx context.Context, tx *sql.Tx, claim Wor
 	if seen != revision || progress.Operation.JobID != claim.JobID() {
 		return WorkerProgress{}, ErrEffectNotAuthorized
 	}
-	if (progress.Boundary == BoundaryWithdraw || progress.Boundary == BoundaryPublish || progress.CompletedWithdrawal != nil) && progress.Operation.Pins.BaselineDisposition == BaselineRunning {
+	routeCheck := progress.Boundary == BoundaryPublish || progress.Boundary == BoundaryComplete
+	if (progress.Boundary == BoundaryWithdraw || routeCheck || progress.CompletedWithdrawal != nil) && progress.Operation.Pins.BaselineDisposition == BaselineRunning {
 		progress.PreviousPublication = publication
 	}
-	if progress.Boundary == BoundaryPublish && progress.Operation.Pins.BaselineDisposition == BaselineStopped {
+	if routeCheck && progress.Operation.Pins.BaselineDisposition == BaselineStopped {
 		progress.PreviousStop = stop
 	}
 	return progress, nil
@@ -234,7 +245,17 @@ func nextWorkerBoundary(operation Operation, attempt int, effects []journalEffec
 			Boundary: spec.key.Boundary, ComponentName: spec.key.ComponentName, Mode: spec.mode,
 		})
 	}
-	if result.Boundary == BoundaryStop || operation.includesStart() && (result.Boundary == BoundaryStart || result.Boundary == BoundaryHealth || result.Boundary == BoundaryPublish) {
+	if result.Boundary == BoundaryComplete && operation.Action != Stop {
+		if len(effects) < 2 {
+			return WorkerProgress{}, ErrInvalidEffect
+		}
+		published := effects[len(effects)-2]
+		if published.spec.key.Boundary != BoundaryPublish || published.intent == nil || published.receipt == nil || published.receipt.Outcome != OutcomeServing {
+			return WorkerProgress{}, ErrInvalidEffect
+		}
+		result.CompletedPublication = published.intent
+	}
+	if result.Boundary != "" && result.Boundary != BoundaryWithdraw && (operation.includesStop() || operation.includesStart()) {
 		// An already-running Start goes directly to health without withdrawal.
 		if len(effects) == 0 || effects[0].spec.key.Boundary != BoundaryWithdraw ||
 			effects[0].intent == nil || effects[0].receipt == nil || effects[0].receipt.Outcome != OutcomeRoutesAbsent {

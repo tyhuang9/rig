@@ -115,6 +115,21 @@ func TestGatewayCurrentLifecyclePublicationSources(t *testing.T) {
 			if _, err := gatewayCurrentPublicationPlanV2(saved, p, 1); err == nil {
 				t.Fatal("future intent")
 			}
+			complete := p
+			complete.Boundary = applifecycle.BoundaryComplete
+			complete.CompletedPublication = &p.Pending[0]
+			complete.Pending = nil
+			if !completionRouteMatches(saved, complete, 3) || completionRouteMatches(stopped.Effective, complete, 3) ||
+				completionRouteMatches(saved, complete, 1) {
+				t.Fatal("completion did not require recorded publication and the correct attempt")
+			}
+			if _, err := complete.PendingPublication(); err == nil {
+				t.Fatal("completion granted publication")
+			}
+			complete.PreviousStop = nil
+			if completionRouteMatches(saved, complete, 3) {
+				t.Fatal("completion lost the previous stop")
+			}
 			p.PreviousStop = p.CompletedWithdrawal
 			if _, err := gatewayCurrentPublicationPlanV2(saved, p, 3); err == nil {
 				t.Fatal("replaced stop command with later observation")
