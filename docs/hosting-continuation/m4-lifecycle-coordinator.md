@@ -642,6 +642,83 @@ worker and test changes together. Preserve route records, immutable journal
 entries, containers and scoped runtime configuration. Require a fresh
 inspection before resuming an uncertain operation.
 
+### Restoring retained traffic after health
+
+The internal `DispatchPublication` worker resumes the publish boundary of a
+generated V2 rebind application. It requires the same controller database,
+runtime domain, effects lease, active deployment and running job attempt.
+Both gateway locks stay held through the serving receipt. No SQLite writer
+is held over Docker calls.
+
+For a running Restart, reconstruct the previous serving record from the
+withdrawal command and preceding publication. For a stopped Start or
+Restart, validate the original stopped anchor and the last Stop that
+actually withdrew traffic. Repeated observation-only stops keep that
+identity. An already serving Start can advance protected authority only
+when both physical configs already match. The separate health handoff for
+that path remains outside this change.
+
+Before changing traffic, retain one immutable publication intent. Check
+the exact runtime roster and hardening, health, network and alias owners,
+direct endpoint transports, localhost, LAN and neighboring routes. Only
+the target app's traffic and authority may change, along with the enclosing
+revision and digest. Keep the same deployment, containers and LAN allocation.
+
+| Observed state with a pending intent | Recovery |
+| --- | --- |
+| Dormant live and restart configs | Stage and validate the serving config, then reload live. |
+| Live serving, restart dormant | Recheck the live listeners and pinned endpoints before installing the restart file. Skip reload. |
+| Both serving, original protected record | Verify both configs and listeners, then compare and replace the protected record. |
+| Matching protected publication | Observe again and commit the SQL receipt without rewriting files or issuing gateway commands. |
+| Unexpected restart-only change, foreign config, failed health or changed authority | Stop without a receipt. Preserve the unresolved intent and inspect before retry. |
+
+Live traffic may have changed even when a command returns an error.
+An interrupted reload can leave the app reachable with a dormant restart
+file. No compensating reload is authorized. A successful serving receipt
+leaves the completion boundary unstarted. Keep public actions disabled.
+To back out, disable dispatch and revert the worker changes together.
+Retain protected records, runtime resources, scoped configuration and
+immutable history for reconciliation.
+
+#### Local publication evidence
+
+Go 1.26.7 on Windows and WSL Ubuntu passed 39 baseline cases at
+`b21c99a`. At `29666c8` both platforms passed the same 57 focused cases,
+with the race detector on Linux. Both passed all 106 worker cases and
+three additional tagged fixture checks without a daemon. The focused
+and full selections together covered 154 distinct cases per platform
+before the tagged checks. Another 124 Linux regression cases brought
+gateway lifecycle coverage to all 22 parent tests and 152 cases including
+subtests. Counts overlap.
+
+The two-app simulation lost the reload acknowledgment and then the SQL
+receipt. Recovery preserved LAN settings, the serving neighbor and the
+protected file. The SQLite test reacquired controller ownership and the
+effects lease across nine attempts. A trigger aborted publication receipt
+insertion on attempt eight. Attempt nine recorded the receipt against
+the original intent without repeating any of the five publication
+commands. The earlier five withdrawal commands also ran only once.
+
+The first SQLite run exposed a simulator restriction. Its direct Docker
+network probe required the endpoint to appear in the live Caddy config.
+The fixture now permits pre-publication probes for the pinned app endpoints
+after checking exact membership, unique alias, running state and health.
+The existing missing-upstream refusal still passes outside this fixture.
+
+```sh
+go test -race -count=1 -json -timeout=20m ./internal/applifecycle ./internal/generatedlifecycle ./internal/generatedingress ./internal/generatedruntime -run '^Test(LifecycleWorkerProgress|GatewayCurrentLifecycle(StartGateway|StopGateway|WithdrawalRecordHistory|Publication)|GatewayRebindMultiRunnerCurrentCommandRefusal|WorkerPublication|WorkerStartup|WorkerHealthAfterRunningStartRecovery|RetainedRuntimeAggregateStartCapacityAndReservationSafety)'
+go test -race -count=1 -json -timeout=20m ./internal/generatedingress -run '^TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen$'
+go test -count=1 -json -timeout=25m ./internal/generatedlifecycle
+go test -tags live_docker -count=1 -json ./internal/generatedlifecycle -run '^TestRetainedRestart'
+go test -count=1 -json -timeout=20m ./internal/generatedingress -run '^TestGatewayCurrentLifecycle(Withdrawal(Apply|Observer|StagingFiles|HTTP|RecordRecovery|Projection|Refusal|SelectedUpgrade|SQLiteRecovery)|StopHandoffLock|RouteAnchor)'
+```
+
+Windows used plain tests with a 25-minute limit for the two race commands.
+The SQLite test simulates component receipts and Docker. The worker suite
+separately exercises pinned container inspections. Live gateway recovery,
+process termination, application-owned database persistence and end-to-end
+job completion remain unverified.
+
 ### Ordinary deployment binding storage
 
 Each ordinary deployment needs an immutable binding to its accepted desired

@@ -16,6 +16,7 @@ import (
 	"github.com/hostd/hostd/internal/applifecycle"
 	"github.com/hostd/hostd/internal/controllerowner"
 	"github.com/hostd/hostd/internal/database"
+	"github.com/hostd/hostd/internal/generatedroute"
 	"github.com/hostd/hostd/internal/jobs"
 	"github.com/hostd/hostd/internal/runtime/deploymenteffects"
 )
@@ -28,6 +29,12 @@ type interruptedWithdrawalJournal struct {
 func (j *interruptedWithdrawalJournal) CommitWithdrawal(ctx context.Context, claim applifecycle.WorkerClaim, observation applifecycle.WithdrawalObservation) error {
 	err := j.Repository.CommitWithdrawal(ctx, claim, observation)
 	j.interrupted = err != nil && strings.Contains(err.Error(), "interrupt receipt")
+	return err
+}
+
+func (j *interruptedWithdrawalJournal) CommitPublication(ctx context.Context, claim applifecycle.WorkerClaim, observation applifecycle.PublicationObservation) error {
+	err := j.Repository.CommitPublication(ctx, claim, observation)
+	j.interrupted = err != nil && strings.Contains(err.Error(), "interrupt publish")
 	return err
 }
 
@@ -53,7 +60,7 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 	var frozen []byte
 	var stop, start applifecycle.Intent
 	defer func() { clear(frozen) }()
-	for attempt := 1; attempt <= 7; attempt++ {
+	for attempt := 1; attempt <= 9; attempt++ {
 		func() {
 			m := freshGatewayRebindRecoveryManager(f.manager)
 			ctx := context.Background()
@@ -191,6 +198,65 @@ func TestGatewayCurrentLifecycleWithdrawalRecordSQLiteReopen(t *testing.T) {
 			// Reopen with a new owner after the cancelled attempt. The gateway
 			// fixture simulates the two component receipts, leaving Docker
 			// dispatch and its census checks to the worker suite.
+			if attempt >= 8 {
+				if attempt == 8 {
+					p, err := repo.ReadStartDeliveryProgress(ctx, claim)
+					if err != nil || p.Boundary != applifecycle.BoundaryHealth || len(p.Missing) != 1 {
+						t.Fatalf("health recovery: %v", err)
+					}
+					tx, err := db.BeginTx(ctx, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer tx.Rollback()
+					health, created, err := repo.BeginBoundaryTx(ctx, tx, claim, p.Operation, p.Missing[0])
+					if err != nil || !created {
+						t.Fatalf("retain health: %v", err)
+					}
+					if err := tx.Commit(); err != nil {
+						t.Fatal(err)
+					}
+					recordGatewayTestComponent(t, ctx, db, repo, claim, health, applifecycle.OutcomeHealthy)
+					r.publicationEndpoints = make(map[generatedroute.RouteEndpoint]bool)
+					for _, endpoint := range r.predecessorState.Apps[appID].Route.Endpoints {
+						r.publicationEndpoints[endpoint] = true
+					}
+					if _, err := db.Exec(`CREATE TEMP TRIGGER interrupt_publish BEFORE INSERT ON application_lifecycle_effect_receipts
+						WHEN NEW.boundary='publish' BEGIN SELECT RAISE(ABORT, 'interrupt publish'); END`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				journal := &interruptedWithdrawalJournal{Repository: repo}
+				publishErr := d.publish(ctx, journal, claim, func() error { return nil })
+				p, err := repo.ReadWorkerProgress(ctx, claim)
+				if err != nil || len(r.effects) != effects+10 {
+					t.Fatalf("publish attempt %d: %d total effects, err=%v read=%v", attempt, len(r.effects)-effects, publishErr, err)
+				}
+				data, err := os.ReadFile(path)
+				defer clear(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if attempt == 8 {
+					intent, err := p.PendingPublication()
+					if !journal.interrupted || publishErr == nil || err != nil || intent.WriterAttempt != 8 || bytes.Equal(frozen, data) {
+						t.Fatalf("publish interruption missing: %v / %v", err, publishErr)
+					}
+					clear(frozen)
+					frozen = bytes.Clone(data)
+				} else {
+					if publishErr != nil || p.Boundary != applifecycle.BoundaryComplete || len(p.Missing) != 1 || p.Complete || !bytes.Equal(frozen, data) {
+						t.Fatalf("publish observation-only retry: %v", publishErr)
+					}
+					var writer, observer int
+					if err := db.QueryRow(`SELECT i.writer_attempt,r.writer_attempt FROM application_lifecycle_effect_intents i
+						JOIN application_lifecycle_effect_receipts r ON r.job_id=i.job_id AND r.boundary=i.boundary
+						WHERE i.job_id=? AND i.boundary='publish'`, jobID).Scan(&writer, &observer); err != nil || writer != 8 || observer != 9 {
+						t.Fatalf("publish journal: %d %d %v", writer, observer, err)
+					}
+				}
+				return
+			}
 			if attempt >= 5 {
 				if attempt == 5 {
 					if _, err := repo.ReadStartDeliveryProgress(ctx, claim); err == nil {

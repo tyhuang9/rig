@@ -31,10 +31,7 @@ func (domain *GeneratedDomain) WithRetainedStartGateway(ctx context.Context, db 
 func (domain *GeneratedDomain) withRetainedGateway(ctx context.Context, db *sql.DB,
 	claim applifecycle.WorkerClaim, phase applifecycle.Boundary, run func(func() error) error,
 ) error {
-	if ctx == nil || ctx.Err() != nil || db == nil || run == nil || domain == nil ||
-		domain.construction == nil || domain.construction.domain != domain ||
-		!validGeneratedDomainConstructionResult(domain.construction.reservation, domain.construction) ||
-		!validGeneratedCandidateAuthority(domain.Candidates()) || domain.Candidates().stores.Database() != db {
+	if !domain.validRetainedGateway(ctx, db) || run == nil {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	repo := applifecycle.New(db)
@@ -59,6 +56,13 @@ func (domain *GeneratedDomain) withRetainedGateway(ctx context.Context, db *sql.
 	defer leave()
 	driver := gatewayWithdrawalDriver{newGatewayWithdrawalObserver(m)}
 	return driver.withDormantGateway(ctx, delivery, claim, run)
+}
+
+func (domain *GeneratedDomain) validRetainedGateway(ctx context.Context, db *sql.DB) bool {
+	return ctx != nil && ctx.Err() == nil && db != nil && domain != nil &&
+		domain.construction != nil && domain.construction.domain == domain &&
+		validGeneratedDomainConstructionResult(domain.construction.reservation, domain.construction) &&
+		validGeneratedCandidateAuthority(domain.Candidates()) && domain.Candidates().stores.Database() == db
 }
 
 type gatewayStopJournal interface {
@@ -91,8 +95,17 @@ func startDelivery(repo gatewayStartJournal) dormantDelivery {
 func (d gatewayWithdrawalDriver) withDormantGateway(ctx context.Context, repo dormantDelivery,
 	claim applifecycle.WorkerClaim, run func(func() error) error,
 ) (result error) {
+	if repo.gatewayWithdrawalJournal == nil || run == nil {
+		return gatewayCurrentPhysicalDriverError(ctx)
+	}
+	return d.withLifecycleLocks(ctx, claim, func() error {
+		return d.dormantGatewayLocked(ctx, repo, claim, run)
+	})
+}
+
+func (d gatewayWithdrawalDriver) withLifecycleLocks(ctx context.Context, claim applifecycle.WorkerClaim, run func() error) (result error) {
 	m := d.manager
-	if ctx == nil || m == nil || repo.gatewayWithdrawalJournal == nil || run == nil || claim.JobID() == "" || claim.Attempt() < 1 {
+	if ctx == nil || m == nil || run == nil || claim.JobID() == "" || claim.Attempt() < 1 {
 		return gatewayCurrentPhysicalDriverError(ctx)
 	}
 	leave, err := deploymenteffects.EnterScope(ctx, m.options.WorkingDirectory)
@@ -111,6 +124,13 @@ func (d gatewayWithdrawalDriver) withDormantGateway(ctx context.Context, repo do
 		}
 	}()
 
+	return run()
+}
+
+func (d gatewayWithdrawalDriver) dormantGatewayLocked(ctx context.Context, repo dormantDelivery,
+	claim applifecycle.WorkerClaim, run func(func() error) error,
+) (result error) {
+	m := d.manager
 	// Re-read under both gateway locks. Never infer a pending withdrawal
 	// from failure to read progress, or fall back to applying it after receipt.
 	p, err := repo.read(ctx, claim)

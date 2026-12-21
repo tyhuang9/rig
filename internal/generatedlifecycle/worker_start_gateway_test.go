@@ -35,7 +35,7 @@ func withdrawnStartup(t *testing.T, action applifecycle.Action, count int) *reta
 func requireDormantStartup(t *testing.T, f *retainedAdapterFixture) {
 	t.Helper()
 	p, err := f.repo.ReadWorkerProgress(f.ctx, f.claim)
-	if err != nil || p.Boundary != applifecycle.BoundaryPublish || len(p.Missing) != 1 || len(p.Pending) != 0 || p.CompletedWithdrawal != nil || p.Complete {
+	if err != nil || p.Boundary != applifecycle.BoundaryPublish || len(p.Missing) != 1 || len(p.Pending) != 0 || p.CompletedWithdrawal == nil || p.Complete {
 		t.Fatalf("unexpected publication progress: %v", err)
 	}
 	if _, err := f.repo.ReadStartDeliveryProgress(f.ctx, f.claim); err == nil {
